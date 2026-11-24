@@ -75,6 +75,41 @@ Prefer the block fetchers (`fetch_info`, `fetch_status`, `update`) over the
 single-register getters when polling; each getter is its own Modbus
 transaction. Full API documentation lives in the crate docs (`cargo doc --open`).
 
+Every request is bounded by `DEFAULT_REQUEST_TIMEOUT` (1 s), so a dead serial
+line yields `TimeoutError` rather than a call that never returns:
+
+```rust
+use std::time::Duration;
+use ruiden::{Ruiden, TimeoutError};
+
+let mut psu = Ruiden::connect_with_timeout("/dev/ttyUSB0", 115_200, 1, Duration::from_secs(3)).await?;
+// …or keep the default and tune an existing handle:
+psu = psu.with_timeout(Duration::from_millis(500));
+
+if let Err(err) = psu.update().await {
+    if err.downcast_ref::<TimeoutError>().is_some() {
+        // no answer on the wire — nothing is listening (or wrong baud/slave ID)
+    }
+}
+```
+
+To attach to a unit that is not reachable yet, let the handshake retry. Each
+attempt re-opens the port, so a late reply cannot be mistaken for the next
+attempt's answer:
+
+```rust
+use std::time::Duration;
+use ruiden::{Retry, Ruiden};
+
+let psu = Ruiden::connect_retrying(
+    "/dev/ttyUSB0",
+    115_200,
+    1,
+    Duration::from_millis(500),
+    Retry { attempts: 20, delay: Duration::from_millis(1_000) },  // ~29 s window
+).await?;
+```
+
 ### CLI
 
 ```console
@@ -85,7 +120,24 @@ $ ruiden flash RD60181_V1.36.bin       # reboot to bootloader, then update
 ```
 
 Common options apply to every subcommand: `--port` (default `/dev/ttyUSB0`),
-`--baud-rate` (default `115200`), `--slave-id` (default `1`).
+`--baud-rate` (default `115200`), `--slave-id` (default `1`), `--timeout` (ms to
+wait for one Modbus reply, default `1000`), `--retries` (extra connect attempts,
+default `10`) and `--retry-delay` (ms between them, default `500`).
+
+The unit does not have to be up when the command starts: every retry re-opens
+the port, so a device node that appears late (adapter just plugged in) or a unit
+that is still booting is picked up as soon as it answers. When it never answers
+you get `no device answered after N attempt(s)` instead of a command that blocks
+forever. Use `--retries 0` to fail at once, or raise the window to wait out a
+cold boot:
+
+```console
+$ ruiden --retries 40 --retry-delay 1000 info   # keep trying for ~80 s
+$ ruiden --retries 0 info                       # one shot, fail fast
+```
+
+The defaults (`--timeout 1000 --retries 10 --retry-delay 500`) allow about 16 s
+for the unit to answer.
 
 ## Notes & safety
 

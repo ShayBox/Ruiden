@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
-use ruiden::{bootloader::Bootloader, register::Register, Ruiden};
+use ruiden::{bootloader::Bootloader, register::Register, Retry, Ruiden, TimeoutError};
+use tokio::time::sleep;
 
 #[derive(Debug, Parser)]
 #[command(author, version, about = "Ruiden RD power supply Modbus tool")]
@@ -19,8 +21,86 @@ struct Args {
     #[arg(short, long, default_value_t = 1, global = true)]
     slave_id: u8,
 
+    /// Milliseconds to wait for the device to answer before giving up
+    #[arg(long, default_value_t = 1_000, value_name = "MS", global = true)]
+    timeout: u64,
+
+    /// Extra connect attempts while the unit is not answering (0 to fail at once)
+    #[arg(long, default_value_t = 10, value_name = "N", global = true)]
+    retries: usize,
+
+    /// Milliseconds to wait between connect attempts
+    #[arg(long, default_value_t = 500, value_name = "MS", global = true)]
+    retry_delay: u64,
+
     #[command(subcommand)]
     command: Command,
+}
+
+/// Serial link options shared by every subcommand.
+#[derive(Debug)]
+struct Link<'a> {
+    port: &'a str,
+    baud_rate: u32,
+    slave_id: u8,
+    timeout: Duration,
+    retry: Retry,
+}
+
+impl Link<'_> {
+    /// Opens the port and identifies the unit, retrying while nothing answers.
+    ///
+    /// Each attempt re-opens the port, so a unit that appears (or finishes
+    /// booting) between attempts is picked up, and a reply that arrives after a
+    /// timeout cannot be mistaken for the next attempt's answer.
+    async fn connect(&self) -> Result<Ruiden> {
+        if self.retry.attempts < 2 {
+            return Ruiden::connect_with_timeout(
+                self.port,
+                self.baud_rate,
+                self.slave_id,
+                self.timeout,
+            )
+            .await;
+        }
+        self.announce();
+
+        Ruiden::connect_retrying(
+            self.port,
+            self.baud_rate,
+            self.slave_id,
+            self.timeout,
+            self.retry,
+        )
+        .await
+    }
+
+    /// Opens the port without talking to the device (see [`dump`]), retrying
+    /// while the device node is not there yet.
+    async fn open(&self) -> Result<Ruiden> {
+        let attempts = self.retry.attempts.max(1);
+        if attempts > 1 {
+            self.announce();
+        }
+
+        for attempt in 1..=attempts {
+            match Ruiden::new(self.port, self.baud_rate, self.slave_id) {
+                Ok(psu) => return Ok(psu.with_timeout(self.timeout)),
+                Err(err) if attempt == attempts => return Err(err),
+                Err(_) => sleep(self.retry.delay).await,
+            }
+        }
+
+        unreachable!("the loop above returns on its last attempt")
+    }
+
+    /// Tells the user on stderr that we are waiting for the unit to show up.
+    fn announce(&self) {
+        eprintln!(
+            "looking for a device on {} ({} attempt(s), {:#?} apart)",
+            self.port, self.retry.attempts, self.retry.delay,
+        );
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -57,30 +137,46 @@ async fn main() -> Result<()> {
         port,
         baud_rate,
         slave_id,
+        timeout,
+        retries,
+        retry_delay,
         command,
     } = Args::parse();
+    let timeout = Duration::from_millis(timeout);
+    let retry = Retry {
+        // `--retries` counts the extra attempts on top of the first one.
+        attempts: retries + 1,
+        delay: Duration::from_millis(retry_delay),
+    };
+    let link = Link {
+        port: &port,
+        baud_rate,
+        slave_id,
+        timeout,
+        retry,
+    };
 
     match command {
-        Command::Info => info(&port, baud_rate, slave_id).await?,
-        Command::Dump => dump(&port, baud_rate, slave_id).await?,
+        Command::Info => info(&link).await?,
+        Command::Dump => dump(&link).await?,
         Command::Set {
             v_set,
             i_set,
             output,
             preset,
         } => {
-            set(&port, baud_rate, slave_id, v_set, i_set, output, preset).await?;
+            set(&link, v_set, i_set, output, preset).await?;
         }
         Command::Flash { firmware } => {
-            flash(&port, baud_rate, slave_id, firmware.as_deref()).await?;
+            flash(&link, firmware.as_deref()).await?;
         }
     }
 
     Ok(())
 }
 
-async fn info(port: &str, baud_rate: u32, slave_id: u8) -> Result<()> {
-    let mut psu = Ruiden::connect(port, baud_rate, slave_id).await?;
+async fn info(link: &Link<'_>) -> Result<()> {
+    let mut psu = link.connect().await?;
     psu.update().await?;
 
     let datetime = if psu.info.model.has_rtc() {
@@ -125,14 +221,22 @@ async fn info(port: &str, baud_rate: u32, slave_id: u8) -> Result<()> {
     Ok(())
 }
 
-async fn dump(port: &str, baud_rate: u32, slave_id: u8) -> Result<()> {
-    let mut psu = Ruiden::connect(port, baud_rate, slave_id).await?;
+async fn dump(link: &Link<'_>) -> Result<()> {
+    let mut psu = link.open().await?;
 
     for address in 0..=255 {
         let name = Register::try_from(address).map_or("", Register::name);
         match psu.read_words(address, 1).await {
             Ok(words) => println!("{name:>11} {address:03}: {}", words[0]),
-            Err(err) => println!("{name:>11} {address:03}: ERROR ({err})"),
+            Err(err) => {
+                println!("{name:>11} {address:03}: ERROR ({err})");
+                // A timeout means the unit is not answering at all: continuing
+                // would repeat the same wait up to 256 times, and a reply that
+                // arrives late could be taken for the next register's.
+                if err.downcast_ref::<TimeoutError>().is_some() {
+                    return Err(err).context("dump aborted: the unit is not answering");
+                }
+            }
         }
     }
 
@@ -140,15 +244,13 @@ async fn dump(port: &str, baud_rate: u32, slave_id: u8) -> Result<()> {
 }
 
 async fn set(
-    port: &str,
-    baud_rate: u32,
-    slave_id: u8,
+    link: &Link<'_>,
     v_set: Option<f32>,
     i_set: Option<f32>,
     output: Option<String>,
     preset: Option<u16>,
 ) -> Result<()> {
-    let mut psu = Ruiden::connect(port, baud_rate, slave_id).await?;
+    let mut psu = link.connect().await?;
 
     if let Some(v_set) = v_set {
         psu.set_v_set(v_set).await?;
@@ -173,8 +275,8 @@ async fn set(
     Ok(())
 }
 
-async fn flash(port: &str, baud_rate: u32, slave_id: u8, firmware: Option<&Path>) -> Result<()> {
-    let mut boot = Bootloader::enter(port, baud_rate, slave_id).await?;
+async fn flash(link: &Link<'_>, firmware: Option<&Path>) -> Result<()> {
+    let mut boot = Bootloader::enter(link.port, link.baud_rate, link.slave_id).await?;
     let info = boot.info().await?;
 
     println!("Model   : {} ({})", info.model(), info.id);
