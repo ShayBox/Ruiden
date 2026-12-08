@@ -1,5 +1,7 @@
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
@@ -40,11 +42,11 @@ struct Args {
 /// Serial link options shared by every subcommand.
 #[derive(Debug)]
 struct Link<'a> {
-    port: &'a str,
+    port:      &'a str,
     baud_rate: u32,
-    slave_id: u8,
-    timeout: Duration,
-    retry: Retry,
+    slave_id:  u8,
+    timeout:   Duration,
+    retry:     Retry,
 }
 
 impl Link<'_> {
@@ -107,8 +109,12 @@ impl Link<'_> {
 enum Command {
     /// Print device identification and live measurements
     Info,
-    /// Print every Modbus register from 0 to 255
+    /// Print every Modbus register the crate knows about
     Dump,
+    /// Print the `UniSoft` custom firmware's extra registers (needs the
+    /// `unisoft` feature)
+    #[cfg(feature = "unisoft")]
+    Unisoft,
     /// Configure setpoints and options
     Set {
         /// Voltage setpoint in volts
@@ -146,7 +152,7 @@ async fn main() -> Result<()> {
     let retry = Retry {
         // `--retries` counts the extra attempts on top of the first one.
         attempts: retries + 1,
-        delay: Duration::from_millis(retry_delay),
+        delay:    Duration::from_millis(retry_delay),
     };
     let link = Link {
         port: &port,
@@ -159,6 +165,8 @@ async fn main() -> Result<()> {
     match command {
         Command::Info => info(&link).await?,
         Command::Dump => dump(&link).await?,
+        #[cfg(feature = "unisoft")]
+        Command::Unisoft => unisoft(&link).await?,
         Command::Set {
             v_set,
             i_set,
@@ -225,20 +233,119 @@ async fn dump(link: &Link<'_>) -> Result<()> {
     let mut psu = link.open().await?;
 
     for address in 0..=255 {
-        let name = Register::try_from(address).map_or("", Register::name);
-        match psu.read_words(address, 1).await {
-            Ok(words) => println!("{name:>11} {address:03}: {}", words[0]),
-            Err(err) => {
-                println!("{name:>11} {address:03}: ERROR ({err})");
-                // A timeout means the unit is not answering at all: continuing
-                // would repeat the same wait up to 256 times, and a reply that
-                // arrives late could be taken for the next register's.
-                if err.downcast_ref::<TimeoutError>().is_some() {
-                    return Err(err).context("dump aborted: the unit is not answering");
-                }
+        dump_register(
+            &mut psu,
+            address,
+            Register::try_from(address).map_or("", Register::name),
+        )
+        .await?;
+    }
+
+    // The UniSoft firmware keeps its extra registers from 512 up; dumping them
+    // too would stall for a timeout per register on stock firmware, so it only
+    // happens when the crate was built with the `unisoft` feature.
+    #[cfg(feature = "unisoft")]
+    if psu.is_unisoft().await.unwrap_or(false) {
+        use ruiden::unisoft::Register as Custom;
+
+        // Three registers of that bank are write-only in effect: reading 563
+        // clears the event flags and reading 524 resets the sample accumulators
+        // behind 523/524. Dumping is a diagnostic act, so they are still read,
+        // but the side effect is announced first.
+        println!("note: reading 523/524 resets the averaging window, 563 clears the event flags");
+        for address in Custom::MAGIC.address()..=Custom::M9_OPP_L.address() {
+            dump_register(
+                &mut psu,
+                address,
+                Custom::try_from(address).map_or("", Custom::name),
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Reads and prints a single register; a silent unit aborts the whole dump.
+async fn dump_register(psu: &mut Ruiden, address: u16, name: &str) -> Result<()> {
+    match psu.read_words(address, 1).await {
+        Ok(words) => println!("{name:>11} {address:03}: {}", words[0]),
+        Err(err) => {
+            println!("{name:>11} {address:03}: ERROR ({err})");
+            // A timeout means the unit is not answering at all: continuing
+            // would repeat the same wait for every remaining register, and a
+            // reply that arrives late could be taken for the next register's.
+            if err.downcast_ref::<TimeoutError>().is_some() {
+                return Err(err).context("dump aborted: the unit is not answering");
             }
         }
     }
+
+    Ok(())
+}
+
+/// The extra state only the `UniSoft` firmware exposes.
+#[cfg(feature = "unisoft")]
+async fn unisoft(link: &Link<'_>) -> Result<()> {
+    let mut psu = link.connect().await?;
+    anyhow::ensure!(
+        psu.is_unisoft().await?,
+        "the unit does not answer register 512, so it is not running the custom firmware"
+    );
+
+    let firmware = psu.unisoft_firmware().await?;
+    println!("FW       : {firmware} (protocol {})", firmware.protocol);
+    println!("DISPLAY  : {}", psu.unisoft_display_id().await?);
+
+    let m = psu.unisoft_measurements().await?;
+    println!("V_SET    : {} V", m.v_set);
+    println!("I_SET    : {} A", m.i_set);
+    println!("V_IN     : {} V", m.v_in);
+    println!("V_OUT    : {} V", m.v_out);
+    println!("I_OUT    : {} A", m.i_out);
+    println!("P_OUT    : {} W", m.p_out);
+    println!("V_OUT_AVG: {} V", m.v_out_avg);
+    println!("I_OUT_AVG: {} A", m.i_out_avg);
+    println!("INT_C    : {} C", m.int_c);
+    println!("EXT_C    : {} C", m.ext_c);
+    println!("V_BAT    : {} V", m.v_bat);
+    println!("AH       : {} Ah", m.ah);
+    println!("WH       : {} Wh", m.wh);
+    println!("TIMER    : {} s", m.timer);
+    println!("CHARGE_T : {} s", m.charge_time);
+    println!("STATE    : {:?}", m.state);
+    println!("CHARGE   : {:?}", m.charge);
+
+    let limits = psu.unisoft_limits().await?;
+    println!("OVP      : {} V", limits.ovp);
+    println!("OCP      : {} A", limits.ocp);
+    println!("OPP      : {} W", limits.opp);
+    println!("ORP      : {} V", limits.orp);
+    println!("UVP      : {} V", limits.uvp);
+    println!("UCP      : {} A", limits.ucp);
+    println!("UCPT     : {} s", limits.ucpt);
+
+    let adc = psu.unisoft_adc().await?;
+    println!("ADC_T    : {}/{}", adc.internal_temp, adc.battery_temp);
+    println!("ADC_V    : {}/{}", adc.input_voltage, adc.battery_voltage);
+    println!("ADC_OUT_V: {}", adc.output_voltage);
+    println!("ADC_OUT_I: {}", adc.output_current);
+
+    println!("BOOT     : {}", psu.unisoft_boot_state().await?);
+    println!("LANGUAGE : {}", psu.unisoft_language().await?);
+    println!("BAUD     : {}", psu.unisoft_baudrate().await?.to_bps());
+    println!("USB_BAUD : {}", psu.unisoft_usb_baudrate().await?.to_bps());
+    println!("GRAPH    : {:?}", psu.unisoft_graph_window().await?);
+    println!("LOCKS    : {:?}", psu.unisoft_locks().await?);
+    println!("PRESET0  : {:?}", psu.unisoft_preset(0).await?);
+    println!("HOME     : {:?}", psu.unisoft_home_settings().await?);
+    println!("CHARGE_S : {:?}", psu.unisoft_charge_settings().await?);
+    println!("SETTINGS : {:?}", psu.unisoft_settings().await?);
+    println!("QUICK    : {:?}", psu.unisoft_quick_settings().await?);
+    println!("BUZZER   : {:?}", psu.unisoft_buzzer_settings().await?);
+    println!("SESSION  : {:?}", psu.unisoft_session_settings().await?);
+    // Reading the event flags clears them, so this is reported last.
+    println!("EVENTS   : {:?}", psu.unisoft_events().await?);
 
     Ok(())
 }

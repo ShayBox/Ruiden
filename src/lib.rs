@@ -73,11 +73,27 @@
 //! and silently re-sending (possibly a write) is not the safe default. Polling
 //! loops should catch [`TimeoutError`] and call [`Ruiden::connect_retrying`] again.
 //!
+//! ## Custom firmware (`unisoft` feature)
+//!
+//! The community `UniSoft` build keeps the stock map above and adds a second
+//! register bank from address 512 up: read-only measurement mirrors, a state
+//! word that reports every protection (`STATE_OVERPOWER`, `ORP`, `UVP`, …),
+//! signed temperature registers, the configured protection limits, raw ADC
+//! values, self-averaged output readings, event flags that drain on read, the
+//! menu settings as bulk blocks, and preset slots with an over-power limit.
+//!
+//! All of it sits behind the `unisoft` cargo feature: build with
+//! `cargo build --features unisoft` and use the `unisoft` module, whose docs
+//! carry a worked example. Stock firmware does not answer those addresses, so
+//! a timeout from `Ruiden::is_unisoft` is the normal way to detect it.
+//!
 //! ## Safety notes
 //!
 //! - The calibration registers (55-62) and [`Register::CAL_COMMIT`] are
 //!   exposed through the low-level read/write helpers but deliberately have no
-//!   high-level API: miscalibration can make the supply dangerous.
+//!   high-level API: miscalibration can make the supply dangerous. The custom
+//!   firmware's extra calibration registers (890-893) and its `0x1501` commit
+//!   key are left without helpers for the same reason.
 //! - Some Ruiden stock firmware revisions break Modbus on USB; the community
 //!   `UniSoft` firmware (see the README for links) is known to work.
 
@@ -86,15 +102,21 @@ pub mod info;
 pub mod model;
 pub mod register;
 
+#[cfg(feature = "unisoft")]
+pub mod unisoft;
+
+use std::{
+    error::Error,
+    fmt::{Debug, Display, Formatter, Result as FmtResult},
+    future::Future,
+};
+
 use anyhow::{bail, ensure, Context as _, Result};
 use info::{double_word, per_mille, serial_number, temperature};
 pub use info::{CvCc, DateTime, Info, Preset, Protection, Status};
 pub use model::Model;
 use register::Register;
 pub use register::{CAL_COMMIT_NVRAM, CMD_REBOOT};
-use std::error::Error;
-use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
-use std::future::Future;
 use tokio::time::{sleep, timeout, Duration};
 use tokio_modbus::{client::Context, prelude::*, Address, Quantity};
 use tokio_serial::SerialStream;
@@ -133,14 +155,14 @@ pub struct Retry {
     /// Total attempts, including the first one (`1` = no retry).
     pub attempts: usize,
     /// Pause between attempts.
-    pub delay: Duration,
+    pub delay:    Duration,
 }
 
 impl Default for Retry {
     fn default() -> Self {
         Self {
             attempts: DEFAULT_CONNECT_ATTEMPTS,
-            delay: DEFAULT_RETRY_DELAY,
+            delay:    DEFAULT_RETRY_DELAY,
         }
     }
 }
