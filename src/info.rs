@@ -6,9 +6,7 @@
 
 use std::fmt::{self, Display, Formatter};
 
-use anyhow::{bail, Error as AnyhowError, Result};
-
-use crate::{model::Model, register::Register, Word, WordPair};
+use crate::{model::Model, register::Register, Error, Word, WordPair};
 
 /// Combines a `[high, low]` word pair into a 32-bit value.
 ///
@@ -20,14 +18,22 @@ pub fn double_word([high, low]: WordPair) -> u32 {
     (u32::from(high) << 16) | u32::from(low)
 }
 
+/// Splits a 32-bit value into the `[high, low]` words a pair register expects.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)] // the low half belongs in the low word
+pub const fn split_pair(value: u32) -> WordPair {
+    [(value >> 16) as Word, value as Word]
+}
+
 /// Decodes a `[sign, value]` word pair into a signed temperature.
 ///
 /// The sign register uses `0` for positive and `1` for negative; the value
 /// register holds the unsigned magnitude in degrees.
 #[must_use]
+#[allow(clippy::cast_possible_wrap)] // magnitudes sit in u16 words
 pub const fn temperature([sign, value]: WordPair) -> i16 {
     // Device temperature magnitudes always fit in an i16.
-    let degrees = value.cast_signed();
+    let degrees = value as i16;
     if sign == 0 {
         degrees
     } else {
@@ -50,8 +56,58 @@ pub fn per_mille(value: u32) -> f32 {
     value as f32 / 1_000.0
 }
 
+/// Encodes a boolean as the `0`/`1` word the firmware expects.
+#[must_use]
+pub const fn flag_word(on: bool) -> Word {
+    on as Word
+}
+
+/// Converts a scaled physical value into a raw register word.
+///
+/// # Errors
+/// [`Error::InvalidValue`] for non-finite or negative values,
+/// [`Error::NotRepresentable`] when the scaled value exceeds one word.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn scaled_word(value: f32, mul: f32) -> crate::Result<Word> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(Error::InvalidValue { value });
+    }
+    let raw = f64::from(value) * f64::from(mul);
+    if raw > f64::from(Word::MAX) {
+        return Err(Error::NotRepresentable {
+            value,
+            scale: mul,
+            bits: 16,
+        });
+    }
+
+    Ok(raw.round() as Word)
+}
+
+/// Converts a scaled physical value into the `[high, low]` of a pair register.
+///
+/// # Errors
+/// As [`scaled_word`], with `bits: 32` on overflow.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn scaled_pair(value: f32, mul: f32) -> crate::Result<WordPair> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(Error::InvalidValue { value });
+    }
+    let raw = f64::from(value) * f64::from(mul);
+    if raw > f64::from(u32::MAX) {
+        return Err(Error::NotRepresentable {
+            value,
+            scale: mul,
+            bits: 32,
+        });
+    }
+
+    Ok(split_pair(raw.round() as u32))
+}
+
 /// Regulation mode of the output ([`Register::CV_CC`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum CvCc {
     /// Constant voltage
     #[default]
@@ -80,6 +136,7 @@ impl Display for CvCc {
 
 /// Output protection that tripped ([`Register::OVP_OCP`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum Protection {
     /// No protection has tripped
     #[default]
@@ -114,6 +171,7 @@ impl Display for Protection {
 ///
 /// Not every model has one, see [`Model::has_rtc`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct DateTime {
     pub year:   Word,
     pub month:  Word,
@@ -164,6 +222,7 @@ impl Display for DateTime {
 /// Identification, identification and settings block: registers
 /// [`Register::ID`] through [`Register::I_RANGE`] (0-20).
 #[derive(Debug, Default, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Info {
     /// Raw device ID (register 0)
     pub id:      Word,
@@ -185,8 +244,6 @@ pub struct Info {
     pub v_out:   f32,
     /// Output current (A)
     pub i_out:   f32,
-    /// Charge shown on the display (Ah)
-    pub ah:      f32,
     /// Output power (W)
     pub p_out:   f32,
     /// Input voltage (V)
@@ -208,6 +265,7 @@ pub struct Info {
 /// Battery/energy block: registers [`Register::BAT_MODE`] through
 /// [`Register::WH_L`] (32-41).
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Status {
     /// Battery mode active
     pub bat_mode: bool,
@@ -223,8 +281,31 @@ pub struct Status {
     pub wh:       f32,
 }
 
+/// Device options block: registers [`Register::OPT_TAKE_OK`] through
+/// [`Register::OPT_LIGHT`] (66-72).
+#[allow(clippy::struct_excessive_bools)] // mirrors the register block
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Options {
+    /// Setpoints are accepted while the output is on
+    pub take_ok:  bool,
+    /// Setpoints are recalled when the output turns off
+    pub take_out: bool,
+    /// The output state is restored on power-on
+    pub boot_pow: bool,
+    /// Buzzer enabled
+    pub buzz:     bool,
+    /// Boot logo enabled
+    pub logo:     bool,
+    /// Display language index
+    pub lang:     Word,
+    /// Backlight level
+    pub light:    Word,
+}
+
 /// One preset/memory slot (M0-M9): setpoints plus output protection limits.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Preset {
     /// Voltage setpoint (V)
     pub v:   f32,
@@ -246,18 +327,19 @@ const fn pair_at(words: &[Word], register: Register) -> WordPair {
 }
 
 impl TryFrom<&[Word]> for Info {
-    type Error = AnyhowError;
+    type Error = crate::Error;
 
     /// Decodes the register block `ID..=I_RANGE` (addresses 0-20).
-    fn try_from(words: &[Word]) -> Result<Self> {
+    fn try_from(words: &[Word]) -> crate::Result<Self> {
         let first = Register::ID.address() as usize;
         let last = Register::I_RANGE.address() as usize;
-        if words.len() < last - first + 1 {
-            bail!(
-                "expected at least {} words for the info block, got {}",
-                last - first + 1,
-                words.len()
-            );
+        let expected = last - first + 1;
+        if words.len() < expected {
+            return Err(Error::ShortBlock {
+                block: "info block",
+                expected,
+                got: words.len(),
+            });
         }
 
         let id = word_at(words, Register::ID);
@@ -283,8 +365,8 @@ impl TryFrom<&[Word]> for Info {
             i_set: f32::from(word_at(words, Register::I_SET)) / i_mul,
             v_out: f32::from(word_at(words, Register::V_OUT)) / v_mul,
             i_out: f32::from(word_at(words, Register::I_OUT)) / i_mul,
-            ah: f32::from(word_at(words, Register::AH)) / 1_000.0,
-            p_out: f32::from(word_at(words, Register::P_OUT)) / model.p_mul(),
+            #[allow(clippy::cast_precision_loss)] // the device range fits in f32
+            p_out: double_word(pair_at(words, Register::P_OUT_H)) as f32 / model.p_mul(),
             v_in: f32::from(word_at(words, Register::V_IN)) / model.v_in_mul(),
             keypad: word_at(words, Register::KEYPAD) != 0,
             ovp_ocp: Protection::from(word_at(words, Register::OVP_OCP)),
@@ -303,14 +385,14 @@ impl Status {
     ///
     /// # Errors
     /// Will return `Err` if the slice is shorter than the register block.
-    pub fn from_words(words: &[Word], model: Model) -> Result<Self> {
-        let len = Register::WH_L.address() - Register::BAT_MODE.address() + 1;
-        if words.len() < usize::from(len) {
-            bail!(
-                "expected at least {} words for the status block, got {}",
-                len,
-                words.len()
-            );
+    pub fn from_words(words: &[Word], model: Model) -> crate::Result<Self> {
+        let expected = usize::from(Register::WH_L.address() - Register::BAT_MODE.address() + 1);
+        if words.len() < expected {
+            return Err(Error::ShortBlock {
+                block: "status block",
+                expected,
+                got: words.len(),
+            });
         }
 
         // The slice is indexed relative to the block start.
@@ -329,6 +411,38 @@ impl Status {
     }
 }
 
+impl Options {
+    /// Decodes the register block `OPT_TAKE_OK..=OPT_LIGHT` (addresses 66-72).
+    ///
+    /// # Errors
+    /// Will return `Err` if the slice is shorter than the register block.
+    pub fn from_words(words: &[Word]) -> crate::Result<Self> {
+        let expected =
+            usize::from(Register::OPT_LIGHT.address() - Register::OPT_TAKE_OK.address() + 1);
+        if words.len() < expected {
+            return Err(Error::ShortBlock {
+                block: "options block",
+                expected,
+                got: words.len(),
+            });
+        }
+
+        let at = |register: Register| {
+            words[usize::from(register.address() - Register::OPT_TAKE_OK.address())]
+        };
+
+        Ok(Self {
+            take_ok:  at(Register::OPT_TAKE_OK) != 0,
+            take_out: at(Register::OPT_TAKE_OUT) != 0,
+            boot_pow: at(Register::OPT_BOOT_POW) != 0,
+            buzz:     at(Register::OPT_BUZZ) != 0,
+            logo:     at(Register::OPT_LOGO) != 0,
+            lang:     at(Register::OPT_LANG),
+            light:    at(Register::OPT_LIGHT),
+        })
+    }
+}
+
 impl Preset {
     /// Decodes a preset block of four words: `[v, i, ovp, ocp]`.
     #[must_use]
@@ -340,6 +454,20 @@ impl Preset {
             ocp: f32::from(words[3]) / model.i_mul(0),
         }
     }
+
+    /// Encodes a preset block of four words: `[v, i, ovp, ocp]`, for writing a
+    /// slot through [`crate::Ruiden::set_preset_slot`].
+    ///
+    /// # Errors
+    /// Will return `Err` if a value does not fit its scale.
+    pub fn to_words(self, model: Model) -> crate::Result<[Word; 4]> {
+        Ok([
+            scaled_word(self.v, model.v_mul())?,
+            scaled_word(self.i, model.i_mul(0))?,
+            scaled_word(self.ovp, model.v_mul())?,
+            scaled_word(self.ocp, model.i_mul(0))?,
+        ])
+    }
 }
 
 #[cfg(test)]
@@ -347,12 +475,13 @@ mod tests {
     use super::*;
 
     /// Example RD6018 register block:
-    /// `ID 60181, SN 00011608, FW 136, INT 29C/84F, V_IN 68.07, CV, EXT -89C/-128F`.
+    /// `ID 60181, SN 00011608, FW 136, INT 29C/84F, 1080 W out, V_IN 68.07, CV,
+    /// EXT -89C/-128F`.
     const RD6018_INFO: [Word; 21] = [
         60_181, 0, 11_608, 136, // ID, SN_H, SN_L, FW
         0, 29, 0, 84, // INT_C_S, INT_C, INT_F_S, INT_F
         0, 0, // V_SET, I_SET
-        0, 0, 0, 0, 6_807, // V_OUT, I_OUT, AH, P_OUT, V_IN
+        0, 0, 1, 42_464, 6_807, // V_OUT, I_OUT, P_OUT_H, P_OUT_L, V_IN
         0, 0, 0, 0, 0, 0, // KEYPAD, OVP_OCP, CV_CC, OUTPUT, PRESET, I_RANGE
     ];
 
@@ -372,6 +501,8 @@ mod tests {
         assert_eq!(info.int_c, 29);
         assert_eq!(info.int_f, 84);
         assert!((info.v_in - 68.07).abs() < 1e-3);
+        // 108000 raw does not fit one word: the pair must be combined first.
+        assert!((info.p_out - 1_080.0).abs() < 1e-3);
         assert_eq!(info.cv_cc, CvCc::Cv);
         assert_eq!(info.ovp_ocp, Protection::None);
         assert!(!info.output);
@@ -406,9 +537,49 @@ mod tests {
     }
 
     #[test]
+    fn scaled_pair_splits_and_validates() {
+        // 1080 W at /1000 needs the pair: 1_080_000 exceeds one word.
+        assert_eq!(
+            scaled_pair(1_080.0, 1_000.0).unwrap(),
+            split_pair(1_080_000)
+        );
+        assert!(scaled_pair(5_000_000.0, 1_000.0).is_err());
+        assert!(scaled_pair(-0.5, 100.0).is_err());
+    }
+
+    #[test]
     fn date_time_roundtrip() {
         let dt = DateTime::from_words([2022, 2, 13, 11, 26, 2]);
         assert_eq!(dt.to_string(), "2022-02-13 11:26:02");
         assert_eq!(dt, DateTime::from_words(dt.to_words()));
+    }
+
+    #[test]
+    fn decode_options() {
+        let words = [1, 0, 1, 1, 0, 2, 3]; // TAKE_OK..LIGHT
+        let options = Options::from_words(&words).unwrap();
+        assert!(options.take_ok);
+        assert!(!options.take_out);
+        assert!(options.boot_pow);
+        assert!(options.buzz);
+        assert!(!options.logo);
+        assert_eq!(options.lang, 2);
+        assert_eq!(options.light, 3);
+        assert!(Options::from_words(&words[..6]).is_err());
+    }
+
+    #[test]
+    fn preset_words_round_trip() {
+        let preset = Preset {
+            v:   42.0,
+            i:   3.5,
+            ovp: 60.0,
+            ocp: 20.0,
+        };
+        let words = preset.to_words(Model::RD6012).unwrap();
+        assert_eq!(words, [4_200, 350, 6_000, 2_000]);
+        assert_eq!(Preset::from_words(words, Model::RD6012), preset);
+        // 20 A at the RD6006P's /10000 current scale exceeds one word.
+        assert!(preset.to_words(Model::RD6006P).is_err());
     }
 }

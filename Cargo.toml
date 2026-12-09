@@ -1,24 +1,39 @@
 [package]
 name = "ruiden"
-version = "0.6.0"
+version = "0.7.0"
 authors = ["Shayne Hartford <shaybox@shaybox.com>"]
 edition = "2021"
+rust-version = "1.85"
 description = "Ruiden RD power supply modbus wrapper"
 readme = "README.md"
 license = "MIT"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+repository = "https://github.com/ShayBox/Ruiden"
+keywords = ["modbus", "serial", "power-supply", "rd6006", "instrumentation"]
+categories = ["hardware-support", "asynchronous"]
 
 [dependencies]
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
+clap = { version = "4", optional = true, features = ["derive"] }
+anyhow = { version = "1", optional = true }
+serde = { version = "1", optional = true, features = ["derive"] }
+serde_json = { version = "1", optional = true }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "time"] }
 tokio-modbus = { version = "0.17", default-features = false, features = ["rtu"] }
 tokio-serial = "5"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt"] }
 
 [lints.clippy]
 pedantic = "warn"
 nursery = "warn"
 
+[[bin]]
+name = "ruiden"
+required-features = ["cli"]
+
 [features]
+default = []
+cli = ["dep:anyhow", "dep:clap", "dep:serde_json", "serde", "tokio/macros", "tokio/rt"]
+serde = ["dep:serde"]
 unisoft = []

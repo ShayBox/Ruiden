@@ -20,7 +20,6 @@
 
 use std::{path::Path, time::Duration};
 
-use anyhow::{bail, ensure, Result};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::{sleep, timeout, Instant},
@@ -28,9 +27,11 @@ use tokio::{
 use tokio_serial::SerialStream;
 
 use crate::{
+    error::Result,
     info::serial_number,
     model::Model,
     register::{Register, CMD_REBOOT},
+    Error,
     Word,
 };
 
@@ -173,11 +174,12 @@ impl Bootloader {
     /// Will return `Err` if the unit does not answer with a valid `inf` block.
     pub async fn info(&mut self) -> Result<BootInfo> {
         let res = self.command(CMD_INFO, 13).await?;
-        ensure!(res.len() == 13, "no response from bootloader");
-        ensure!(
-            &res[0..3] == RSP_INFO,
-            "invalid bootloader response: {res:02x?}"
-        );
+        if res.len() != 13 {
+            return Err(Error::NoBootloaderReply);
+        }
+        if &res[0..3] != RSP_INFO {
+            return Err(Error::BadBootloaderReply { response: res });
+        }
         let sn = u32::from_le_bytes([res[3], res[4], res[5], res[6]]);
         let id = Word::from(res[7]) | (Word::from(res[8]) << 8);
         Ok(BootInfo {
@@ -223,10 +225,9 @@ impl Bootloader {
             if self.detect().await? {
                 return Ok(());
             }
-            ensure!(
-                started.elapsed() < deadline,
-                "unit did not enter bootloader mode"
-            );
+            if started.elapsed() >= deadline {
+                return Err(Error::NotInBootloader);
+            }
             sleep(POLL_INTERVAL).await;
         }
     }
@@ -241,19 +242,19 @@ impl Bootloader {
     /// acknowledged, or I/O fails.
     pub async fn flash(&mut self, firmware: &[u8], mut progress: impl FnMut(usize)) -> Result<()> {
         let res = self.command(CMD_FLASH, RSP_READY.len()).await?;
-        ensure!(res == RSP_READY, "failed to enter flash mode: {res:02x?}");
+        if res != RSP_READY {
+            return Err(Error::FlashRejected { response: res });
+        }
 
         for (pos, chunk) in firmware.chunks(BLOCK_SIZE).enumerate() {
             self.stream.write_all(chunk).await?;
             self.stream.flush().await?;
             let mut ack = [0u8; 2];
             match timeout(REPLY_TIMEOUT, self.stream.read_exact(&mut ack)).await {
-                Ok(Ok(_)) => ensure!(
-                    ack == *RSP_OK,
-                    "flash failed at chunk {pos}: bad ack {ack:02x?}"
-                ),
+                Ok(Ok(_)) if ack == *RSP_OK => {}
+                Ok(Ok(_)) => return Err(Error::FlashBadAck { chunk: pos, ack }),
                 Ok(Err(e)) => return Err(e.into()),
-                Err(_) => bail!("no acknowledgement for chunk {pos}"),
+                Err(_) => return Err(Error::FlashNoAck { chunk: pos }),
             }
             progress(pos * BLOCK_SIZE + chunk.len());
         }

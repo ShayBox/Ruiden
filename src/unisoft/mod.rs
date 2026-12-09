@@ -7,14 +7,13 @@
 //! quick, buzzer, timer) and preset slots that also carry an over-power limit.
 //!
 //! ```no_run
-//! # use anyhow::Result;
-//! # use ruiden::Ruiden;
+//! # use ruiden::{LinkConfig, Result, Ruiden};
 //! # async fn run() -> Result<()> {
-//! let mut psu = Ruiden::connect("/dev/ttyUSB0", 115_200, 1).await?;
+//! let mut psu = Ruiden::connect(&LinkConfig::new("/dev/ttyUSB0", 115_200, 1)).await?;
 //!
 //! //   Ask the unit whether it runs the custom firmware (register 512).
 //! if !psu.is_unisoft().await? {
-//!     anyhow::bail!("stock firmware");
+//!     return Ok(()); // stock firmware does not answer register 512
 //! }
 //! let firmware = psu.unisoft_firmware().await?;
 //! println!("{firmware} (protocol {})", firmware.protocol);
@@ -36,7 +35,6 @@
 pub mod decode;
 pub mod register;
 
-use anyhow::{ensure, Context as _, Result};
 pub use decode::{
     Adc,
     Baudrate,
@@ -79,8 +77,10 @@ pub use decode::{
 pub use register::Register;
 
 use crate::{
+    error::Result,
     info::{double_word, per_mille},
     register::Register as StockRegister,
+    Error,
     Ruiden,
     Word,
     Words,
@@ -166,11 +166,19 @@ impl Ruiden {
 
     /// Whether the unit answers [`Register::MAGIC`] with [`FW_MAGIC`].
     ///
+    /// Stock firmware rejects register 512 with a Modbus exception or stays
+    /// silent; both cases are reported as `false` rather than an error. After a
+    /// timeout the reply may still be in flight, so re-open the port before
+    /// issuing further requests.
+    ///
     /// # Errors
-    /// Will return `Err` if the Modbus read fails or times out, which is what
-    /// stock firmware does.
+    /// Will return `Err` only for transport failures other than a timeout.
     pub async fn is_unisoft(&mut self) -> Result<bool> {
-        Ok(self.read_unisoft(Register::MAGIC).await? == FW_MAGIC)
+        match self.read_unisoft(Register::MAGIC).await {
+            Ok(word) => Ok(word == FW_MAGIC),
+            Err(err) if err.is_exception() || err.is_timeout() => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// Firmware identity: magic value, protocol revision, version and build.
@@ -242,16 +250,18 @@ impl Ruiden {
     ///
     /// # Errors
     /// Will return `Err` if the Modbus read fails.
+    #[allow(clippy::cast_possible_wrap)] // signed temperature register
     pub async fn unisoft_int_c(&mut self) -> Result<i16> {
-        Ok(self.read_unisoft(Register::INT_C).await?.cast_signed())
+        Ok(self.read_unisoft(Register::INT_C).await? as i16)
     }
 
     /// External/battery probe in °C from the signed register 528.
     ///
     /// # Errors
     /// Will return `Err` if the Modbus read fails.
+    #[allow(clippy::cast_possible_wrap)] // signed temperature register
     pub async fn unisoft_ext_c(&mut self) -> Result<i16> {
-        Ok(self.read_unisoft(Register::EXT_C).await?.cast_signed())
+        Ok(self.read_unisoft(Register::EXT_C).await? as i16)
     }
 
     /// Battery voltage in volts, register 529.
@@ -414,7 +424,7 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` if either Modbus write fails.
     pub async fn set_unisoft_charge_settings(&mut self, settings: &ChargeSettings) -> Result<()> {
-        let words = settings.to_words(self.info.model);
+        let words = settings.to_words(self.info.model)?;
         self.write_unisoft_range(Register::CHG_RESET_AH_WH, &words)
             .await?;
 
@@ -462,7 +472,7 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` if either Modbus write fails.
     pub async fn set_unisoft_quick_settings(&mut self, settings: &QuickSettings) -> Result<()> {
-        let words = settings.to_words(self.info.model);
+        let words = settings.to_words(self.info.model)?;
         self.write_unisoft_range(Register::QS_UVP, &words).await?;
 
         self.save(Save::QuickSettings).await
@@ -663,7 +673,7 @@ impl Ruiden {
     /// Will return `Err` if the slot is out of range or the write fails.
     pub async fn set_unisoft_preset(&mut self, slot: u8, preset: &PresetExt) -> Result<()> {
         let base = unisoft_preset_base(slot)?;
-        let words = preset.to_words(self.info.model);
+        let words = preset.to_words(self.info.model)?;
 
         self.write_words(base, &words).await
     }
@@ -676,10 +686,11 @@ impl Ruiden {
         let base = unisoft_preset_base(slot)?;
         let words = self.read_words(base, 6).await?;
 
-        words
-            .as_slice()
-            .try_into()
-            .context("short read for the preset block")
+        words.as_slice().try_into().map_err(|_| Error::ShortBlock {
+            block:    "preset block",
+            expected: 6,
+            got:      words.len(),
+        })
     }
 
     /* Commands */
@@ -698,20 +709,13 @@ impl Ruiden {
     /// register (256).
     ///
     /// As with [`Ruiden::reboot_to_bootloader`], the unit usually resets without
-    /// answering, so a [`crate::TimeoutError`] counts as success.
+    /// answering, so a [`crate::Error::Timeout`] counts as success.
     ///
     /// # Errors
     /// Will return `Err` for a Modbus exception or a transport error other than
     /// a missing reply.
     pub async fn restart(&mut self) -> Result<()> {
-        match self
-            .write_words(StockRegister::SYS_CMD.address(), &[CMD_RESTART])
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(err) if err.downcast_ref::<crate::TimeoutError>().is_some() => Ok(()),
-            Err(err) => Err(err),
-        }
+        self.system_command(CMD_RESTART).await
     }
 
     /* Generic access to the custom register bank */
@@ -723,10 +727,11 @@ impl Ruiden {
     pub async fn read_unisoft(&mut self, register: Register) -> Result<Word> {
         let mut words = self.read_words(register.address(), 1).await?;
 
-        words
-            .pop()
-            .context("empty read response")
-            .with_context(|| format!("reading {}", register.name()))
+        words.pop().ok_or(Error::ShortBlock {
+            block:    register.name(),
+            expected: 1,
+            got:      words.len(),
+        })
     }
 
     /// Reads `high` and the register right after it, as `[high, low]`.
@@ -740,11 +745,11 @@ impl Ruiden {
     pub async fn read_unisoft_pair(&mut self, high: Register) -> Result<[Word; 2]> {
         let words = self.read_words(high.address(), 2).await?;
 
-        words
-            .as_slice()
-            .try_into()
-            .context("short read response")
-            .with_context(|| format!("reading {} + 1", high.name()))
+        words.as_slice().try_into().map_err(|_| Error::ShortBlock {
+            block:    high.name(),
+            expected: 2,
+            got:      words.len(),
+        })
     }
 
     /// Reads the inclusive register range `first..=last` in one request.
@@ -779,11 +784,12 @@ impl Ruiden {
 /// # Errors
 /// Will return `Err` if the slot is out of range.
 fn unisoft_preset_base(slot: u8) -> Result<u16> {
-    ensure!(
-        slot < PRESET_SLOTS,
-        "preset slot {slot} out of range 0-{}",
-        PRESET_SLOTS - 1
-    );
+    if slot >= PRESET_SLOTS {
+        return Err(Error::InvalidSlot {
+            slot: u16::from(slot),
+            max:  PRESET_SLOTS - 1,
+        });
+    }
 
     Ok(PresetExt::base(slot))
 }

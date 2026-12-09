@@ -8,12 +8,12 @@
 
 use std::fmt::{self, Display, Formatter};
 
-use anyhow::{bail, Result};
-
 use crate::{
-    info::{per_mille, CvCc},
+    error::Result,
+    info::{double_word, flag_word, per_mille, scaled_pair, scaled_word, split_pair, CvCc},
     model::Model,
     unisoft::register::Register,
+    Error,
     Word,
     Words,
 };
@@ -406,11 +406,6 @@ const fn set_bit(word: &mut Word, index: u16, on: bool) {
     } else {
         *word &= !(1 << index);
     }
-}
-
-/// Writes a boolean as the `0`/`1` the firmware expects.
-fn flag_word(on: bool) -> Word {
-    Word::from(on)
 }
 
 /// Bit field of [`Register::STATE`]: the front-panel state in one read.
@@ -1092,14 +1087,13 @@ struct Block<'a> {
 impl<'a> Block<'a> {
     /// Wraps `words` after checking that it covers `first..=last`.
     fn checked(first: Register, last: Register, words: &'a [Word]) -> Result<Self> {
-        let needed = usize::from(last.address() - first.address() + 1);
-        if words.len() < needed {
-            bail!(
-                "expected at least {} words for the {} block, got {}",
-                needed,
-                first.name(),
-                words.len()
-            );
+        let expected = usize::from(last.address() - first.address() + 1);
+        if words.len() < expected {
+            return Err(Error::ShortBlock {
+                block: first.name(),
+                expected,
+                got: words.len(),
+            });
         }
 
         Ok(Self {
@@ -1116,7 +1110,7 @@ impl<'a> Block<'a> {
     fn double(&self, high: Register) -> u32 {
         let at = usize::from(high.address() - self.base);
 
-        (u32::from(self.words[at]) << 16) | u32::from(self.words[at + 1])
+        double_word([self.words[at], self.words[at + 1]])
     }
 
     fn flag(&self, register: Register) -> bool {
@@ -1136,35 +1130,6 @@ impl<'a> Block<'a> {
     fn scaled_double(&self, high: Register, mul: f32) -> f32 {
         self.double(high) as f32 / mul
     }
-
-    /// Scales a physical value up into a register word.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn unscaled(value: f32, mul: f32) -> Word {
-        let raw = (f64::from(value) * f64::from(mul)).round();
-        debug_assert!(
-            raw <= f64::from(Word::MAX),
-            "{value} does not fit one register at scale {mul}"
-        );
-
-        raw as Word
-    }
-
-    /// Scales a physical value up into the `[high, low]` of a pair register.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn unscaled_double(value: f32, mul: f32) -> [Word; 2] {
-        split_pair((f64::from(value) * f64::from(mul)).round() as u32)
-    }
-}
-
-/// Splits a 32-bit value into the `[high, low]` words a pair register expects.
-#[allow(clippy::cast_possible_truncation)] // the low half belongs in the low word
-const fn split_pair(value: u32) -> [Word; 2] {
-    [(value >> 16) as Word, value as Word]
-}
-
-/// Joins the `[high, low]` of a pair register back into a 32-bit value.
-fn join_pair(high: Word, low: Word) -> u32 {
-    (u32::from(high) << 16) | u32::from(low)
 }
 
 impl Measurements {
@@ -1172,6 +1137,7 @@ impl Measurements {
     ///
     /// # Errors
     /// Will return `Err` if the slice is shorter than the register block.
+    #[allow(clippy::cast_possible_wrap)] // signed temperature registers
     pub fn from_words(words: &[Word], model: Model, i_range: Word) -> Result<Self> {
         let block = Block::checked(Register::V_SET, Register::CHARGE_TIME_L, words)?;
         let (v_mul, i_mul) = (model.v_mul(), model.i_mul(i_range));
@@ -1187,8 +1153,8 @@ impl Measurements {
             i_out_avg:   block.scaled(Register::I_OUT_AVG, i_mul),
             state:       block.value(Register::STATE),
             charge:      block.value(Register::CHARGE_STATE),
-            int_c:       block.word(Register::INT_C).cast_signed(),
-            ext_c:       block.word(Register::EXT_C).cast_signed(),
+            int_c:       block.word(Register::INT_C) as i16,
+            ext_c:       block.word(Register::EXT_C) as i16,
             v_bat:       block.scaled(Register::V_BAT, v_mul),
             ah:          per_mille(block.double(Register::AH_H)),
             wh:          per_mille(block.double(Register::WH_H)),
@@ -1386,30 +1352,27 @@ impl ChargeSettings {
     }
 
     /// Encodes the 13 words of the block, for writing back to 640.
-    #[must_use]
-    pub fn to_words(self, model: Model) -> Words {
-        let capacity = Block::unscaled_double(self.cut_off_capacity, 1_000.0);
+    ///
+    /// # Errors
+    /// Will return `Err` if a current or capacity value does not fit its scale.
+    pub fn to_words(self, model: Model) -> Result<Words> {
+        let capacity = scaled_pair(self.cut_off_capacity, 1_000.0)?;
 
-        [
-            vec![
-                flag_word(self.reset_ah_wh),
-                flag_word(self.buzzer),
-                self.style.to_word(),
-                self.mem_cell,
-                self.cut_off_time,
-                Block::unscaled(self.cut_off_current, model.i_mul(0)),
-            ],
-            vec![
-                capacity[0],
-                capacity[1],
-                self.over_temp,
-                self.dv_dt,
-                self.dv_dt_delay,
-                self.zero_dv_dt_delay,
-                self.i_off_delay,
-            ],
-        ]
-        .concat()
+        Ok(vec![
+            flag_word(self.reset_ah_wh),
+            flag_word(self.buzzer),
+            self.style.to_word(),
+            self.mem_cell,
+            self.cut_off_time,
+            scaled_word(self.cut_off_current, model.i_mul(0))?,
+            capacity[0],
+            capacity[1],
+            self.over_temp,
+            self.dv_dt,
+            self.dv_dt_delay,
+            self.zero_dv_dt_delay,
+            self.i_off_delay,
+        ])
     }
 }
 
@@ -1531,22 +1494,24 @@ impl QuickSettings {
     }
 
     /// Encodes the 10 words of the block, for writing back to 700.
-    #[must_use]
-    pub fn to_words(self, model: Model) -> Words {
+    ///
+    /// # Errors
+    /// Will return `Err` if a threshold does not fit its scale.
+    pub fn to_words(self, model: Model) -> Result<Words> {
         let (v_mul, i_mul) = (model.v_mul(), model.i_mul(0));
 
-        vec![
-            Block::unscaled(self.uvp, v_mul),
-            Block::unscaled(self.orp, v_mul),
+        Ok(vec![
+            scaled_word(self.uvp, v_mul)?,
+            scaled_word(self.orp, v_mul)?,
             flag_word(self.orp_enable),
             self.orp_timeout,
             self.graph_window.to_word(),
             flag_word(self.green_term_out),
-            Block::unscaled(self.ucp, i_mul),
+            scaled_word(self.ucp, i_mul)?,
             self.ucpt,
-            Block::unscaled(self.min_input, 10.0),
-            Block::unscaled(self.max_output, v_mul),
-        ]
+            scaled_word(self.min_input, 10.0)?,
+            scaled_word(self.max_output, v_mul)?,
+        ])
     }
 }
 
@@ -1629,24 +1594,26 @@ impl PresetExt {
             i:   f32::from(words[1]) / i_mul,
             ovp: f32::from(words[2]) / v_mul,
             ocp: f32::from(words[3]) / i_mul,
-            opp: join_pair(words[4], words[5]) as f32 / model.p_mul(),
+            opp: double_word([words[4], words[5]]) as f32 / model.p_mul(),
         }
     }
 
     /// Encodes as `[v, i, ovp, ocp, opp_h, opp_l]`.
-    #[must_use]
-    pub fn to_words(self, model: Model) -> Word6 {
+    ///
+    /// # Errors
+    /// Will return `Err` if a value does not fit its scale.
+    pub fn to_words(self, model: Model) -> Result<Word6> {
         let (v_mul, i_mul) = (model.v_mul(), model.i_mul(0));
-        let [opp_h, opp_l] = Block::unscaled_double(self.opp, model.p_mul());
+        let [opp_h, opp_l] = scaled_pair(self.opp, model.p_mul())?;
 
-        [
-            Block::unscaled(self.v, v_mul),
-            Block::unscaled(self.i, i_mul),
-            Block::unscaled(self.ovp, v_mul),
-            Block::unscaled(self.ocp, i_mul),
+        Ok([
+            scaled_word(self.v, v_mul)?,
+            scaled_word(self.i, i_mul)?,
+            scaled_word(self.ovp, v_mul)?,
+            scaled_word(self.ocp, i_mul)?,
             opp_h,
             opp_l,
-        ]
+        ])
     }
 
     /// The first register of preset slot `slot` (`0..=9`).
@@ -1741,7 +1708,7 @@ mod tests {
         at(Register::P_OUT_H, 0);
         at(Register::P_OUT_L, 15_000);
         at(Register::STATE, 0x0101);
-        at(Register::INT_C, (-4i16).cast_unsigned());
+        at(Register::INT_C, 0xFFFC); // -4 as u16
         at(Register::AH_H, 1);
         at(Register::AH_L, 0);
         at(Register::TIMER_H, 0);
@@ -1805,8 +1772,20 @@ mod tests {
 
     #[test]
     fn other_blocks_round_trip() {
-        assert_eq!(ChargeSettings::default().to_words(Model::RD6018).len(), 13);
-        assert_eq!(QuickSettings::default().to_words(Model::RD6018).len(), 10);
+        assert_eq!(
+            ChargeSettings::default()
+                .to_words(Model::RD6018)
+                .unwrap()
+                .len(),
+            13
+        );
+        assert_eq!(
+            QuickSettings::default()
+                .to_words(Model::RD6018)
+                .unwrap()
+                .len(),
+            10
+        );
         assert_eq!(BuzzerSettings::default().to_words().len(), 9);
         assert_eq!(SessionSettings::default().to_words().len(), 6);
 
@@ -1815,7 +1794,7 @@ mod tests {
             cut_off_current: 3.0,
             ..ChargeSettings::default()
         };
-        let words = charge.to_words(Model::RD6018);
+        let words = charge.to_words(Model::RD6018).unwrap();
         let back = ChargeSettings::from_words(&words, Model::RD6018).unwrap();
         assert!((back.cut_off_capacity - 12.345).abs() < 1e-6);
         assert!((back.cut_off_current - 3.0).abs() < 1e-6);
@@ -1839,7 +1818,7 @@ mod tests {
             ocp: 20.0,
             opp: 1_080.0,
         };
-        let back = PresetExt::from_words(preset.to_words(Model::RD6018), Model::RD6018);
+        let back = PresetExt::from_words(preset.to_words(Model::RD6018).unwrap(), Model::RD6018);
         assert_eq!(back, preset);
         assert_eq!(PresetExt::base(3), 938);
     }

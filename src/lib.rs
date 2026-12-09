@@ -2,18 +2,17 @@
 //!
 //! A Rust library (and companion CLI) for Ruiden RD-series bench power
 //! supplies over Modbus RTU: RD6006, RD6006P, RD6012, RD6012P, RD6018,
-//! RD6018W, RD6024, RD6030 and the battery-powered RK6006.
+//! RD6018P, RD6018W, RD6024, RD6030 and the battery-powered RK6006.
 //!
 //! ## Library example
 //!
 //! ```no_run
-//! use anyhow::Result;
-//! use ruiden::Ruiden;
+//! use ruiden::{LinkConfig, Result, Ruiden};
 //!
 //! # #[allow(dead_code)]
 //! async fn run() -> Result<()> {
 //! //   Open the port and identify the unit (registers 0-20).
-//! let mut psu = Ruiden::connect("/dev/ttyUSB0", 115_200, 1).await?;
+//! let mut psu = Ruiden::connect(&LinkConfig::new("/dev/ttyUSB0", 115_200, 1)).await?;
 //! println!("Found {}", psu.info.model);
 //!
 //! //   Refresh every measurement in two bulk reads.
@@ -30,38 +29,36 @@
 //!
 //! ## Polling strategy
 //!
-//! Prefer [`Ruiden::fetch_info`] and [`Ruiden::fetch_status`] (or
-//! [`Ruiden::update`]) over the single-register getters: each getter is its own
-//! Modbus transaction, while the bulk reads fetch whole blocks in one.
+//! Prefer [`Ruiden::fetch_info`], [`Ruiden::fetch_status`] and
+//! [`Ruiden::fetch_options`] (or [`Ruiden::update`]) over the single-register
+//! getters: each getter is its own Modbus transaction, while the bulk reads
+//! fetch whole blocks in one.
 //!
 //! ## Timeouts
 //!
 //! Modbus RTU is request/response: if nothing is attached to the serial line
 //! (unplugged, unpowered, wrong slave ID or baud) the reply never arrives and a
 //! read would block forever. Every request is therefore bounded by
-//! [`DEFAULT_REQUEST_TIMEOUT`], which surfaces as [`TimeoutError`] in the error
-//! chain. Tune it with [`Ruiden::with_timeout`] or
-//! [`Ruiden::connect_with_timeout`].
+//! [`DEFAULT_REQUEST_TIMEOUT`], which surfaces as [`Error::Timeout`] in the
+//! error chain. Tune it with [`Ruiden::with_timeout`] or
+//! [`LinkConfig::with_timeout`].
 //!
 //! A request that gave up while the unit was still answering leaves the reply on
 //! the wire, so the next transaction can be misframed; after a timeout, prefer
 //! re-opening the port (as [`Ruiden::connect`] does) over issuing more requests
-//! on the same handle. [`Ruiden::connect_retrying`] does exactly that, and keeps
+//! on the same handle. [`LinkConfig::with_retry`] does exactly that, and keeps
 //! asking until the unit shows up:
 //!
 //! ```no_run
 //! # use std::time::Duration;
-//! # use anyhow::Result;
-//! # use ruiden::{Retry, Ruiden};
+//! # use ruiden::{LinkConfig, Result, Retry, Ruiden};
 //! # async fn run() -> Result<()> {
 //! //   Up to 20 attempts, 500 ms apart: start this before switching the
 //! //   supply on (or before plugging it in) and it attaches as soon as it can.
-//! let psu = Ruiden::connect_retrying(
-//!     "/dev/ttyUSB0",
-//!     115_200,
-//!     1,
-//!     Duration::from_millis(500),
-//!     Retry { attempts: 20, delay: Duration::from_millis(500) },
+//! let psu = Ruiden::connect(
+//!     &LinkConfig::new("/dev/ttyUSB0", 115_200, 1)
+//!         .with_timeout(Duration::from_millis(500))
+//!         .with_retry(Retry { attempts: 20, delay: Duration::from_millis(500) }),
 //! )
 //! .await?;
 //! # Ok(())
@@ -71,7 +68,7 @@
 //! Retrying is deliberately limited to that handshake: once the unit has
 //! identified itself, a later timeout means the line went dead mid-transaction,
 //! and silently re-sending (possibly a write) is not the safe default. Polling
-//! loops should catch [`TimeoutError`] and call [`Ruiden::connect_retrying`] again.
+//! loops should catch [`Error::Timeout`] and re-run [`Ruiden::connect`].
 //!
 //! ## Custom firmware (`unisoft` feature)
 //!
@@ -84,8 +81,9 @@
 //!
 //! All of it sits behind the `unisoft` cargo feature: build with
 //! `cargo build --features unisoft` and use the `unisoft` module, whose docs
-//! carry a worked example. Stock firmware does not answer those addresses, so
-//! a timeout from `Ruiden::is_unisoft` is the normal way to detect it.
+//! carry a worked example. Stock firmware does not implement those addresses,
+//! so [`Ruiden::is_unisoft`] reports `false` for the exception or timeout it
+//! answers with.
 //!
 //! ## Safety notes
 //!
@@ -97,7 +95,11 @@
 //! - Some Ruiden stock firmware revisions break Modbus on USB; the community
 //!   `UniSoft` firmware (see the README for links) is known to work.
 
+#[macro_use]
+mod macros;
+
 pub mod bootloader;
+pub mod error;
 pub mod info;
 pub mod model;
 pub mod register;
@@ -105,15 +107,18 @@ pub mod register;
 #[cfg(feature = "unisoft")]
 pub mod unisoft;
 
+#[cfg(test)]
+mod mock;
+
 use std::{
-    error::Error,
-    fmt::{Debug, Display, Formatter, Result as FmtResult},
+    fmt::{Debug, Formatter, Result as FmtResult},
     future::Future,
 };
 
-use anyhow::{bail, ensure, Context as _, Result};
-use info::{double_word, per_mille, serial_number, temperature};
-pub use info::{CvCc, DateTime, Info, Preset, Protection, Status};
+use error::Ctx as _;
+pub use error::{Error, Result};
+use info::{double_word, flag_word, per_mille, scaled_word, serial_number, temperature};
+pub use info::{CvCc, DateTime, Info, Options, Preset, Protection, Status};
 pub use model::Model;
 use register::Register;
 pub use register::{CAL_COMMIT_NVRAM, CMD_REBOOT};
@@ -128,11 +133,6 @@ pub type Words = Vec<Word>;
 /// Two consecutive register values, ordered `[high, low]`.
 pub type WordPair = [Word; 2];
 
-/// The address written to a boolean option register to enable it.
-const BOOL_TRUE: Word = 1;
-/// The address written to a boolean option register to disable it.
-const BOOL_FALSE: Word = 0;
-
 /// Number of preset slots (M0-M9).
 pub const PRESET_SLOTS: u8 = 10;
 
@@ -145,10 +145,16 @@ pub const PRESET_SLOTS: u8 = 10;
 /// CLI `--timeout` flag.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(1_000);
 
+/// Time to wait for the unit to echo a system command (reboot, restart).
+///
+/// The unit normally resets without answering, so the wait is deliberately
+/// shorter than [`DEFAULT_REQUEST_TIMEOUT`] and giving up counts as success.
+const SYS_CMD_WAIT: Duration = Duration::from_millis(500);
+
 /// How often to re-open the port and re-send the identification read when the
 /// unit does not answer, and how long to pause between attempts.
 ///
-/// Used by [`Ruiden::connect_retrying`]; see also [`DEFAULT_CONNECT_ATTEMPTS`]
+/// Set through [`LinkConfig::with_retry`]; see also [`DEFAULT_CONNECT_ATTEMPTS`]
 /// and [`DEFAULT_RETRY_DELAY`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retry {
@@ -167,41 +173,70 @@ impl Default for Retry {
     }
 }
 
-/// Default number of attempts made by [`Ruiden::connect_retrying`].
-///
-/// [`Ruiden::connect`] and [`Ruiden::connect_with_timeout`] never retry; they
-/// are the single-shot variants.
+/// Default attempt count of [`Retry`], used by the CLI's retry defaults.
 pub const DEFAULT_CONNECT_ATTEMPTS: usize = 10;
-/// Default pause between [`Ruiden::connect_retrying`] attempts.
+/// Default pause between retrying connect attempts.
 pub const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
-/// Returned when the unit does not answer within the configured timeout.
-///
-/// Usually means no device (or a device with a wrong slave ID / baud) is on the
-/// line. Detect it with `err.downcast_ref::<TimeoutError>()`. The late reply may
-/// still be sitting in the port buffer, so re-open the port before talking to
-/// the unit again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimeoutError;
+/// Everything needed to open a link to a unit, used by [`Ruiden::open`] and
+/// [`Ruiden::connect`].
+#[derive(Debug, Clone)]
+pub struct LinkConfig {
+    /// Serial port path, e.g. `"/dev/ttyUSB0"`.
+    pub port:      String,
+    /// Serial baud rate, e.g. `115_200`.
+    pub baud_rate: u32,
+    /// Modbus slave ID.
+    pub slave_id:  SlaveId,
+    /// Response timeout for every individual Modbus request.
+    pub timeout:   Duration,
+    /// Re-connect policy; `None` (the default) makes a single attempt.
+    pub retry:     Option<Retry>,
+}
 
-impl Display for TimeoutError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        write!(f, "device did not answer in time")
+impl LinkConfig {
+    /// A link to `port` at `baud_rate` speaking to `slave_id`, using
+    /// [`DEFAULT_REQUEST_TIMEOUT`] and no retrying.
+    #[must_use]
+    pub fn new(port: impl Into<String>, baud_rate: u32, slave_id: SlaveId) -> Self {
+        Self {
+            port: port.into(),
+            baud_rate,
+            slave_id,
+            timeout: DEFAULT_REQUEST_TIMEOUT,
+            retry: None,
+        }
+    }
+
+    /// Response timeout for every individual Modbus request (builder style).
+    ///
+    /// Pass [`Duration::MAX`] to wait indefinitely, i.e. no timeout at all.
+    #[must_use]
+    pub const fn with_timeout(mut self, wait: Duration) -> Self {
+        self.timeout = wait;
+        self
+    }
+
+    /// Re-open the port and retry the handshake while the unit does not answer
+    /// (builder style).
+    #[must_use]
+    pub const fn with_retry(mut self, retry: Retry) -> Self {
+        self.retry = Some(retry);
+        self
     }
 }
 
-impl Error for TimeoutError {}
-
 /// A connected Ruiden power supply.
 ///
-/// The [`Self::info`] and [`Self::status`] fields hold the most recently
-/// fetched blocks, refreshed by [`Self::fetch_info`], [`Self::fetch_status`]
-/// and [`Self::update`].
+/// The [`Self::info`], [`Self::status`] and [`Self::options`] fields hold the
+/// most recently fetched blocks, refreshed by [`Self::fetch_info`],
+/// [`Self::fetch_status`], [`Self::fetch_options`] and [`Self::update`].
 pub struct Ruiden {
     ctx: Context,
     request_timeout: Duration,
     pub info: Info,
     pub status: Status,
+    pub options: Options,
 }
 
 impl Debug for Ruiden {
@@ -209,6 +244,7 @@ impl Debug for Ruiden {
         f.debug_struct("Ruiden")
             .field("info", &self.info)
             .field("status", &self.status)
+            .field("options", &self.options)
             .finish_non_exhaustive()
     }
 }
@@ -218,27 +254,95 @@ impl Ruiden {
 
     /// Opens the serial port without talking to the device.
     ///
-    /// Requests are bounded by [`DEFAULT_REQUEST_TIMEOUT`]; change it with
-    /// [`Self::with_timeout`].
+    /// Requests are bounded by [`LinkConfig::timeout`]; with
+    /// [`LinkConfig::with_retry`] the open itself is retried, e.g. while the
+    /// device node does not exist yet.
     ///
     /// Call [`Self::fetch_info`] before using setpoints: scale factors come
     /// from the device model. [`Self::connect`] does this for you.
     ///
     /// # Errors
     /// Will return `Err` if the serial port cannot be opened.
-    pub fn new(port: &str, baud_rate: u32, slave_id: SlaveId) -> Result<Self> {
-        let builder = tokio_serial::new(port, baud_rate);
-        let transport = SerialStream::open(&builder)
-            .with_context(|| format!("opening {port} at {baud_rate} baud"))?;
-        let slave = Slave(slave_id);
-        let ctx = rtu::attach_slave(transport, slave);
+    pub async fn open(cfg: &LinkConfig) -> Result<Self> {
+        let (attempts, delay) = retry_plan(cfg);
 
-        Ok(Self {
+        for attempt in 1..=attempts {
+            match Self::open_once(cfg) {
+                Ok(psu) => return Ok(psu),
+                Err(err) if attempt == attempts => return Err(err),
+                Err(_) => sleep(delay).await,
+            }
+        }
+
+        unreachable!("the loop above returns on its last attempt")
+    }
+
+    /// Opens the serial port and identifies the device, retrying while the
+    /// unit is not answering yet, if [`LinkConfig::with_retry`] was set.
+    ///
+    /// Every attempt re-opens the port from scratch and re-sends the
+    /// identification read, which covers both cases of a unit that is not
+    /// reachable yet: the device node does not exist yet (a USB-serial adapter
+    /// that has just been plugged in, or the supply is still booting), and the
+    /// device node exists but nothing answers on it. It also throws away any
+    /// reply that arrived after a previous attempt's timeout, so a late answer
+    /// cannot be mistaken for the new one.
+    ///
+    /// # Errors
+    /// Will return `Err` if no attempt managed to open the port and identify
+    /// the device; the error carries the failure of the last attempt.
+    pub async fn connect(cfg: &LinkConfig) -> Result<Self> {
+        let (attempts, delay) = retry_plan(cfg);
+
+        for attempt in 1..=attempts {
+            let outcome = match Self::open_once(cfg) {
+                Ok(mut psu) => match psu.fetch_info().await {
+                    Ok(_) => Ok(psu),
+                    Err(err) => Err(err).ctx(format!("identifying device on {}", cfg.port)),
+                },
+                Err(err) => Err(err),
+            };
+
+            match outcome {
+                Ok(psu) => return Ok(psu),
+                Err(err) if attempt == attempts && attempts > 1 => {
+                    return Err(err).ctx(format!(
+                        "{}: no device answered after {attempts} attempt(s)",
+                        cfg.port
+                    ));
+                }
+                Err(err) if attempt == attempts => return Err(err),
+                Err(_) => sleep(delay).await,
+            }
+        }
+
+        unreachable!("the loop above returns on its last attempt")
+    }
+
+    fn open_once(cfg: &LinkConfig) -> Result<Self> {
+        let builder = tokio_serial::new(&cfg.port, cfg.baud_rate);
+        let transport = SerialStream::open(&builder)
+            .ctx(format!("opening {} at {} baud", cfg.port, cfg.baud_rate))?;
+        let slave = Slave(cfg.slave_id);
+
+        Ok(Self::attach(rtu::attach_slave(transport, slave)).with_timeout(cfg.timeout))
+    }
+
+    /// Wraps an already-attached Modbus RTU context.
+    ///
+    /// For transports that are not a plain serial port by path, e.g.
+    /// RTU-over-TCP from `tokio-modbus`'s `rtu_over_tcp` client or a test
+    /// double. Requests are bounded by [`DEFAULT_REQUEST_TIMEOUT`]; change it
+    /// with [`Self::with_timeout`].
+    #[must_use]
+    pub fn attach(ctx: Context) -> Self {
+        Self {
             ctx,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             info: Info::default(),
             status: Status::default(),
-        })
+            options: Options::default(),
+        }
     }
 
     /// Sets the response timeout for all subsequent requests (builder style).
@@ -254,73 +358,6 @@ impl Ruiden {
     #[must_use]
     pub const fn timeout(&self) -> Duration {
         self.request_timeout
-    }
-
-    /// Opens the serial port and identifies the device, retrying while the
-    /// unit is not answering yet.
-    ///
-    /// Every attempt re-opens the port from scratch and re-sends the
-    /// identification read, which covers both cases of a unit that is not
-    /// reachable yet: the device node does not exist yet (a USB-serial adapter
-    /// that has just been plugged in, or the supply is still booting), and the
-    /// device node exists but nothing answers on it. It also throws away any
-    /// reply that arrived after a previous attempt's timeout, so a late answer
-    /// cannot be mistaken for the new one.
-    ///
-    /// # Errors
-    /// Will return `Err` if no attempt managed to open the port and identify
-    /// the device; the error carries the failure of the last attempt.
-    pub async fn connect_retrying(
-        port: &str,
-        baud_rate: u32,
-        slave_id: SlaveId,
-        wait: Duration,
-        retry: Retry,
-    ) -> Result<Self> {
-        let attempts = retry.attempts.max(1);
-
-        for attempt in 1..=attempts {
-            match Self::connect_with_timeout(port, baud_rate, slave_id, wait).await {
-                Ok(psu) => return Ok(psu),
-                Err(err) if attempt == attempts => {
-                    return Err(err).with_context(|| {
-                        format!("{port}: no device answered after {attempts} attempt(s)")
-                    });
-                }
-                Err(_) => sleep(retry.delay).await,
-            }
-        }
-
-        unreachable!("the loop above returns on its last attempt")
-    }
-
-    /// Opens the serial port and identifies the device in one step.
-    ///
-    /// # Errors
-    /// Will return `Err` if the serial port cannot be opened or the device
-    /// does not answer the identification read within
-    /// [`DEFAULT_REQUEST_TIMEOUT`].
-    pub async fn connect(port: &str, baud_rate: u32, slave_id: SlaveId) -> Result<Self> {
-        Self::connect_with_timeout(port, baud_rate, slave_id, DEFAULT_REQUEST_TIMEOUT).await
-    }
-
-    /// [`Self::connect`] with an explicit response timeout.
-    ///
-    /// # Errors
-    /// Will return `Err` if the serial port cannot be opened or the device
-    /// does not answer the identification read within `wait`.
-    pub async fn connect_with_timeout(
-        port: &str,
-        baud_rate: u32,
-        slave_id: SlaveId,
-        wait: Duration,
-    ) -> Result<Self> {
-        let mut psu = Self::new(port, baud_rate, slave_id)?.with_timeout(wait);
-        psu.fetch_info()
-            .await
-            .with_context(|| format!("identifying device on {port}"))?;
-
-        Ok(psu)
     }
 
     /* Fetchers */
@@ -360,6 +397,22 @@ impl Ruiden {
         self.fetch_status().await?;
 
         Ok(())
+    }
+
+    /// Bulk-reads the device-options block, registers 66-72.
+    ///
+    /// One transaction instead of the seven individual `is_*`/`get_*` option
+    /// getters; the result is cached in [`Self::options`].
+    ///
+    /// # Errors
+    /// Will return `Err` if the Modbus read fails or the response is short.
+    pub async fn fetch_options(&mut self) -> Result<&Options> {
+        let address = Register::OPT_TAKE_OK.address();
+        let quantity = Register::OPT_LIGHT.address() - address + 1;
+        let words = self.read_words(address, quantity).await?;
+        self.options = Options::from_words(&words)?;
+
+        Ok(&self.options)
     }
 
     /* Getters */
@@ -445,7 +498,11 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` if the Modbus read fails.
     pub async fn get_p_out(&mut self) -> Result<f32> {
-        Ok(f32::from(self.read_one(Register::P_OUT).await?) / self.info.model.p_mul())
+        let pair = self.read_pair(Register::P_OUT_H).await?;
+        #[allow(clippy::cast_precision_loss)] // the device range fits in f32
+        let watts = double_word(pair) as f32;
+
+        Ok(watts / self.info.model.p_mul())
     }
 
     /// Input voltage in volts.
@@ -456,12 +513,16 @@ impl Ruiden {
         Ok(f32::from(self.read_one(Register::V_IN).await?) / self.info.model.v_in_mul())
     }
 
-    /// Charge counter shown on the display in amp-hours (register 12).
+    /// Charge counter shown on the display, an alias for [`Self::get_ah`].
+    ///
+    /// Registers 38/39 hold it at a 1000 divisor on every model. Register 12,
+    /// which some older maps label "Ah", is the high word of the output power;
+    /// use [`Self::get_p_out`] for that.
     ///
     /// # Errors
     /// Will return `Err` if the Modbus read fails.
     pub async fn get_ah_display(&mut self) -> Result<f32> {
-        Ok(f32::from(self.read_one(Register::AH).await?) / 1_000.0)
+        self.get_ah().await
     }
 
     /// Whether the keypad is locked.
@@ -470,6 +531,18 @@ impl Ruiden {
     /// Will return `Err` if the Modbus read fails.
     pub async fn is_keypad_locked(&mut self) -> Result<bool> {
         Ok(self.read_one(Register::KEYPAD).await? != 0)
+    }
+
+    /// Lock or unlock the keypad.
+    ///
+    /// Only the lock bit is written; any custom-firmware lock sub-state
+    /// (screen lock, force) is reset, see `unisoft::Ruiden::set_unisoft_locks`
+    /// to control the full word.
+    ///
+    /// # Errors
+    /// Will return `Err` if the write fails.
+    pub async fn set_keypad_locked(&mut self, locked: bool) -> Result<()> {
+        self.write_one(Register::KEYPAD, flag_word(locked)).await
     }
 
     /// Which output protection tripped, if any.
@@ -503,7 +576,6 @@ impl Ruiden {
     pub async fn get_preset(&mut self) -> Result<Word> {
         self.read_one(Register::PRESET).await
     }
-
     /// Current range (RD6012P only: `0` = 6A, `1` = 12A).
     ///
     /// # Errors
@@ -546,6 +618,9 @@ impl Ruiden {
 
     /// Amp-hour counter, registers 38/39 combined, divided by 1000.
     ///
+    /// This is the Ah number on the display; the same value sits in
+    /// [`Status::ah`] after [`Self::fetch_status`].
+    ///
     /// # Errors
     /// Will return `Err` if the Modbus read fails.
     pub async fn get_ah(&mut self) -> Result<f32> {
@@ -569,16 +644,17 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` if the model has no RTC or the Modbus read fails.
     pub async fn get_date_time(&mut self) -> Result<DateTime> {
-        ensure!(
-            self.info.model.has_rtc(),
-            "{} has no real-time clock",
-            self.info.model
-        );
+        if !self.info.model.has_rtc() {
+            return Err(Error::NoRtc {
+                model: self.info.model,
+            });
+        }
         let words = self.read_words(Register::YEAR.address(), 6).await?;
-        let words: [Word; 6] = words
-            .as_slice()
-            .try_into()
-            .context("short read for date/time block")?;
+        let words: [Word; 6] = words.as_slice().try_into().map_err(|_| Error::ShortBlock {
+            block:    "date/time block",
+            expected: 6,
+            got:      words.len(),
+        })?;
 
         Ok(DateTime::from_words(words))
     }
@@ -644,17 +720,19 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` if the slot is out of range or the read fails.
     pub async fn get_preset_slot(&mut self, slot: u8) -> Result<Preset> {
-        ensure!(
-            slot < PRESET_SLOTS,
-            "preset slot {slot} out of range 0-{}",
-            PRESET_SLOTS - 1
-        );
+        if slot >= PRESET_SLOTS {
+            return Err(Error::InvalidSlot {
+                slot: u16::from(slot),
+                max:  PRESET_SLOTS - 1,
+            });
+        }
         let address = Register::M0_V.address() + u16::from(slot) * 4;
         let words = self.read_words(address, 4).await?;
-        let words: [Word; 4] = words
-            .as_slice()
-            .try_into()
-            .context("short read for preset block")?;
+        let words: [Word; 4] = words.as_slice().try_into().map_err(|_| Error::ShortBlock {
+            block:    "preset block",
+            expected: 4,
+            got:      words.len(),
+        })?;
 
         Ok(Preset::from_words(words, self.info.model))
     }
@@ -669,7 +747,9 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` if the value is out of range or the write fails.
     pub async fn set_v_set(&mut self, volts: f32) -> Result<()> {
-        let word = scaled_word(volts, self.info.model.v_mul())?;
+        let model = self.info.model;
+        check_limit("voltage", volts, model.v_max(), model)?;
+        let word = scaled_word(volts, model.v_mul())?;
         self.write_one(Register::V_SET, word).await?;
         self.info.v_set = volts;
 
@@ -684,7 +764,9 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` if the value is out of range or the write fails.
     pub async fn set_i_set(&mut self, amps: f32) -> Result<()> {
-        let word = scaled_word(amps, self.info.model.i_mul(self.info.i_range))?;
+        let model = self.info.model;
+        check_limit("current", amps, model.i_max(self.info.i_range), model)?;
+        let word = scaled_word(amps, model.i_mul(self.info.i_range))?;
         self.write_one(Register::I_SET, word).await?;
         self.info.i_set = amps;
 
@@ -696,7 +778,7 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` if the write fails.
     pub async fn set_output(&mut self, on: bool) -> Result<()> {
-        self.write_one(Register::OUTPUT, bool_word(on)).await?;
+        self.write_one(Register::OUTPUT, flag_word(on)).await?;
         self.info.output = on;
 
         Ok(())
@@ -707,15 +789,37 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` if the slot is out of range or the write fails.
     pub async fn set_preset(&mut self, slot: Word) -> Result<()> {
-        ensure!(
-            slot < u16::from(PRESET_SLOTS),
-            "preset slot {slot} out of range 0-{}",
-            PRESET_SLOTS - 1
-        );
+        if slot >= u16::from(PRESET_SLOTS) {
+            return Err(Error::InvalidSlot {
+                slot,
+                max: PRESET_SLOTS - 1,
+            });
+        }
         self.write_one(Register::PRESET, slot).await?;
         self.info.preset = slot;
 
         Ok(())
+    }
+
+    /// Write the contents of preset/memory slot `0..=9` (registers 80-119).
+    ///
+    /// This stores the preset; recalling it is [`Self::set_preset`]. Scales
+    /// using the model from the last [`Self::fetch_info`].
+    ///
+    /// # Errors
+    /// Will return `Err` if the slot is out of range, a value does not fit its
+    /// scale or the write fails.
+    pub async fn set_preset_slot(&mut self, slot: u8, preset: &Preset) -> Result<()> {
+        if slot >= PRESET_SLOTS {
+            return Err(Error::InvalidSlot {
+                slot: u16::from(slot),
+                max:  PRESET_SLOTS - 1,
+            });
+        }
+        let address = Register::M0_V.address() + u16::from(slot) * 4;
+        let words = preset.to_words(self.info.model)?;
+
+        self.write_words(address, &words).await
     }
 
     /// Set the real-time clock.
@@ -723,11 +827,11 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` if the model has no RTC or the write fails.
     pub async fn set_date_time(&mut self, dt: &DateTime) -> Result<()> {
-        ensure!(
-            self.info.model.has_rtc(),
-            "{} has no real-time clock",
-            self.info.model
-        );
+        if !self.info.model.has_rtc() {
+            return Err(Error::NoRtc {
+                model: self.info.model,
+            });
+        }
         self.write_words(Register::YEAR.address(), &dt.to_words())
             .await
     }
@@ -737,7 +841,7 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` if the write fails.
     pub async fn set_take_ok(&mut self, on: bool) -> Result<()> {
-        self.write_one(Register::OPT_TAKE_OK, bool_word(on)).await
+        self.write_one(Register::OPT_TAKE_OK, flag_word(on)).await
     }
 
     /// Option: recall setpoints when the output turns off.
@@ -745,7 +849,7 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` if the write fails.
     pub async fn set_take_out(&mut self, on: bool) -> Result<()> {
-        self.write_one(Register::OPT_TAKE_OUT, bool_word(on)).await
+        self.write_one(Register::OPT_TAKE_OUT, flag_word(on)).await
     }
 
     /// Option: restore the output state on power-on.
@@ -753,7 +857,7 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` if the write fails.
     pub async fn set_boot_pow(&mut self, on: bool) -> Result<()> {
-        self.write_one(Register::OPT_BOOT_POW, bool_word(on)).await
+        self.write_one(Register::OPT_BOOT_POW, flag_word(on)).await
     }
 
     /// Option: buzzer.
@@ -761,7 +865,7 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` if the write fails.
     pub async fn set_buzz(&mut self, on: bool) -> Result<()> {
-        self.write_one(Register::OPT_BUZZ, bool_word(on)).await
+        self.write_one(Register::OPT_BUZZ, flag_word(on)).await
     }
 
     /// Option: boot logo.
@@ -769,7 +873,7 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` if the write fails.
     pub async fn set_logo(&mut self, on: bool) -> Result<()> {
-        self.write_one(Register::OPT_LOGO, bool_word(on)).await
+        self.write_one(Register::OPT_LOGO, flag_word(on)).await
     }
 
     /// Option: display language index.
@@ -800,22 +904,28 @@ impl Ruiden {
     /// # Errors
     /// Will return `Err` only for serial open/flush failures.
     pub async fn reboot_to_bootloader(&mut self) -> Result<()> {
+        self.system_command(CMD_REBOOT).await
+    }
+
+    /// Write a system command, tolerating the missing reply.
+    ///
+    /// The unit usually resets without answering, so a timeout counts as
+    /// success; a Modbus exception or transport error in the answer is unusual
+    /// but not fatal (the reboot may still have happened), so it is surfaced
+    /// for the caller to decide about.
+    pub(crate) async fn system_command(&mut self, command: Word) -> Result<()> {
         let write = timeout(
-            Duration::from_millis(500),
+            SYS_CMD_WAIT,
             self.ctx
-                .write_single_register(Register::SYS_CMD.address(), CMD_REBOOT),
+                .write_single_register(Register::SYS_CMD.address(), command),
         );
         match write.await {
-            // A clean `06` echo is fine, and so is no reply at all (the device
-            // usually resets without answering, i.e. the `Elapsed` timeout).
+            // A clean `06` echo is fine, and so is no reply at all.
             Ok(Ok(Ok(()))) | Err(_) => Ok(()),
-            // A Modbus exception or a protocol/transport error in the answer is
-            // unusual but not fatal — the reboot may still have happened — so
-            // surface it and let the caller decide.
             Ok(Ok(Err(exc))) => {
-                bail!("device answered the reboot command with an exception: {exc}")
+                Err::<(), Error>(exc.into()).ctx("device answered the system command")
             }
-            Ok(Err(err)) => bail!("device answered the reboot command with an error: {err}"),
+            Ok(Err(err)) => Err::<(), Error>(err.into()).ctx("device answered the system command"),
         }
     }
 
@@ -844,10 +954,12 @@ impl Ruiden {
     /// Will return `Err` if the Modbus read fails.
     pub async fn read_one(&mut self, register: Register) -> Result<Word> {
         let mut words = self.read_words(register.address(), 1).await?;
-        words
-            .pop()
-            .context("empty read response")
-            .with_context(|| format!("reading {}", register.name()))
+
+        words.pop().ok_or(Error::ShortBlock {
+            block:    register.name(),
+            expected: 1,
+            got:      words.len(),
+        })
     }
 
     /// Read two consecutive holding registers, `[high, low]`.
@@ -857,11 +969,12 @@ impl Ruiden {
     /// registers.
     pub async fn read_pair(&mut self, register: Register) -> Result<WordPair> {
         let words = self.read_words(register.address(), 2).await?;
-        words
-            .as_slice()
-            .try_into()
-            .context("short read response")
-            .with_context(|| format!("reading {} + 1", register.name()))
+
+        words.as_slice().try_into().map_err(|_| Error::ShortBlock {
+            block:    register.name(),
+            expected: 2,
+            got:      words.len(),
+        })
     }
 
     /// Write one holding register.
@@ -899,43 +1012,54 @@ impl Ruiden {
     }
 }
 
-/// Await a Modbus request, turning an expired deadline into [`TimeoutError`].
+fn retry_plan(cfg: &LinkConfig) -> (usize, Duration) {
+    cfg.retry.map_or((1, Duration::ZERO), |retry| {
+        (retry.attempts.max(1), retry.delay)
+    })
+}
+
+/// Await a Modbus request, turning an expired deadline into [`Error::Timeout`].
 ///
 /// `tokio_modbus`'s async client has no response timeout of its own, so with no
 /// device on the serial line the request would wait forever.
-async fn guarded<T>(wait: Duration, what: String, request: impl Future<Output = T>) -> Result<T> {
+async fn guarded<T>(wait: Duration, op: String, request: impl Future<Output = T>) -> Result<T> {
     timeout(wait, request)
         .await
-        .map_or_else(|_| Err(TimeoutError).with_context(|| what), Ok)
+        .map_err(|_| Error::Timeout { op })
 }
 
-/// Convert a scaled physical value back into a raw register word.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn scaled_word(value: f32, mul: f32) -> Result<Word> {
-    ensure!(
-        value.is_finite() && value >= 0.0,
-        "value must be a non-negative finite number, got {value}"
-    );
-    let raw = value * mul;
-    ensure!(
-        raw <= f32::from(Word::MAX),
-        "value {value} does not fit in a 16-bit register at scale {mul}"
-    );
-
-    Ok(raw.round() as Word)
-}
-
-const fn bool_word(on: bool) -> Word {
-    if on {
-        BOOL_TRUE
-    } else {
-        BOOL_FALSE
+/// Rejects a setpoint above the model's rated output.
+///
+/// Unknown models carry no rating (`0.0`), which means "no limit recorded"
+/// rather than "nothing may be written". The unit clamps what it accepts; this
+/// only catches plain mistakes such as a misplaced decimal point.
+fn check_limit(what: &'static str, value: f32, max: f32, model: Model) -> Result<()> {
+    if max != 0.0 && value > max {
+        return Err(Error::OutOfRange {
+            what,
+            value,
+            max,
+            model,
+        });
     }
+
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setpoints_are_checked_against_the_rated_output() {
+        assert!(check_limit("voltage", 60.0, Model::RD6018.v_max(), Model::RD6018).is_ok());
+        assert!(check_limit("voltage", 60.1, Model::RD6018.v_max(), Model::RD6018).is_err());
+        assert!(check_limit("current", 6.0, Model::RD6012P.i_max(0), Model::RD6012P).is_ok());
+        assert!(check_limit("current", 6.1, Model::RD6012P.i_max(0), Model::RD6012P).is_err());
+        assert!(check_limit("current", 12.0, Model::RD6012P.i_max(1), Model::RD6012P).is_ok());
+        // an unidentified unit reports no rating, so nothing is rejected
+        assert!(check_limit("current", 99.0, Model::Unknown.i_max(0), Model::Unknown).is_ok());
+    }
 
     #[test]
     fn scaled_word_rounds_and_validates() {
@@ -945,11 +1069,5 @@ mod tests {
         assert!(scaled_word(-1.0, 100.0).is_err());
         assert!(scaled_word(f32::NAN, 100.0).is_err());
         assert!(scaled_word(700.0, 100.0).is_err());
-    }
-
-    #[test]
-    fn bool_words() {
-        assert_eq!(bool_word(true), 1);
-        assert_eq!(bool_word(false), 0);
     }
 }

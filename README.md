@@ -9,11 +9,11 @@ supplies](https://riden.ruidenbdc.com/), speaking Modbus RTU over a serial (USB/
   from the unit; physical values come back already typed as volts, amps and
   watts.
 - **Async Modbus client** built on [`tokio-modbus`](https://crates.io/crates/tokio-modbus),
-  with bulk block reads so polling the full state costs two transactions, not dozens.
+  with bulk block reads so polling the full state costs a handful of transactions, not dozens.
 - **Correct decoding** — signed temperatures (sign-flag registers), 32-bit
   Ah/Wh counters, enum-typed status (CV/CC, OVP/OCP, presets).
-- **Full control API** — setpoints, output enable, preset recall and slot
-  reads, real-time clock, device options.
+- **Full control API** — setpoints, output enable, preset recall and preset
+  slot read/write, real-time clock, device options.
 - **Firmware updating** — the stock bootloader protocol (detect, reboot,
   identify, chunked upload) is implemented directly, no vendor tools required.
 - **Optional `UniSoft` custom-firmware support** — behind the `unisoft` cargo
@@ -23,20 +23,21 @@ supplies](https://riden.ruidenbdc.com/), speaking Modbus RTU over a serial (USB/
 
 ## Supported devices
 
-| Model    | Device ID   | Voltage | Current         | Power | Notes                      |
-|----------|-------------|---------|-----------------|-------|----------------------------|
-| RD6006   | 60060–60064 | ÷100    | ÷1000           | ÷100  |                            |
-| RD6006P  | 60065       | ÷1000   | ÷10000          | ÷1000 |                            |
-| RK6006   | 60066       | ÷100    | ÷1000           | ÷100  | battery variant, no RTC    |
-| RD6012   | 60120–60124 | ÷100    | ÷100            | ÷100  |                            |
-| RD6012P  | 60125–60129 | ÷1000   | ÷10000 / ÷1000¹ | ÷1000 | ¹ depends on current range |
-| RD6018/W | 60180–60189 | ÷100    | ÷100            | ÷100  |                            |
-| RD6024   | 60240–60249 | ÷100    | ÷100            | ÷100  |                            |
-| RD6030   | 60300–60309 | ÷100    | ÷100            | ÷100  | scale factors unverified   |
+| Model   | Device ID   | Voltage | Current        | Power | Rated max                 |
+|---------|-------------|---------|----------------|-------|---------------------------|
+| RD6006  | 60060–60064 | ÷100    | ÷1000          | ÷100  | 60 V / 6 A / 360 W        |
+| RD6006P | 60065       | ÷1000   | ÷10000         | ÷1000 | 60 V / 6 A / 360 W        |
+| RK6006  | 60066       | ÷100    | ÷1000          | ÷100  | 60 V / 6 A / 360 W        |
+| RD6012  | 60120–60124 | ÷100    | ÷100           | ÷100  | 60 V / 12 A / 720 W       |
+| RD6012P | 60125–60129 | ÷1000   | ÷10000 / ÷1000 | ÷1000 | 60 V / 6–12 A / 360–720 W |
+| RD6018  | 60180–60184 | ÷100    | ÷100           | ÷100  | 60 V / 18 A / 1080 W      |
+| RD6018P | 60185–60189 | ÷1000   | ÷1000          | ÷1000 | 60 V / 18 A / 1080 W      |
+| RD6024  | 60240–60249 | ÷100    | ÷100           | ÷100  | 60 V / 24 A / 1440 W      |
+| RD6030  | 60300–60309 | ÷100    | ÷100           | ÷100  | 60 V / 30 A / 1800 W      |
 
 ## Installation
 
-As a library:
+As a library (library-only by default — the CLI dependencies are opt-in):
 
 ```toml
 [dependencies]
@@ -44,13 +45,16 @@ ruiden = { git = "https://github.com/ShayBox/Ruiden" }
 
 # optional: the UniSoft custom-firmware registers (see below)
 # ruiden = { git = "https://github.com/ShayBox/Ruiden", features = ["unisoft"] }
+
+# optional: serde derives on Info/Status/Options and friends
+# ruiden = { git = "https://github.com/ShayBox/Ruiden", features = ["serde"] }
 ```
 
-As a CLI:
+As a CLI (the binary requires the `cli` feature):
 
 ```console
-$ cargo install --git https://github.com/ShayBox/Ruiden
-$ cargo install --git https://github.com/ShayBox/Ruiden --features unisoft  # with the custom-firmware commands
+$ cargo install --git https://github.com/ShayBox/Ruiden --features cli
+$ cargo install --git https://github.com/ShayBox/Ruiden --features cli,unisoft  # with the custom-firmware commands
 ```
 
 ## Usage
@@ -58,13 +62,12 @@ $ cargo install --git https://github.com/ShayBox/Ruiden --features unisoft  # wi
 ### Library
 
 ```rust
-use anyhow::Result;
-use ruiden::Ruiden;
+use ruiden::{LinkConfig, Result, Ruiden};
 
 #[tokio::main]
 async fn main() -> Result<()> {
     // Opens the port and identifies the unit.
-    let mut psu = Ruiden::connect("/dev/ttyUSB0", 115_200, 1).await?;
+    let mut psu = Ruiden::connect(&LinkConfig::new("/dev/ttyUSB0", 115_200, 1)).await?;
     println!("Found {}", psu.info.model);
 
     // Refresh every measurement in two bulk reads.
@@ -79,23 +82,25 @@ async fn main() -> Result<()> {
 }
 ```
 
-Prefer the block fetchers (`fetch_info`, `fetch_status`, `update`) over the
-single-register getters when polling; each getter is its own Modbus
-transaction. Full API documentation lives in the crate docs (`cargo doc --open`).
+Prefer the block fetchers (`fetch_info`, `fetch_status`, `fetch_options`,
+`update`) over the single-register getters when polling; each getter is its own
+Modbus transaction. Full API documentation lives in the crate docs (`cargo doc --open`).
 
 Every request is bounded by `DEFAULT_REQUEST_TIMEOUT` (1 s), so a dead serial
-line yields `TimeoutError` rather than a call that never returns:
+line yields `Error::Timeout` rather than a call that never returns:
 
 ```rust
 use std::time::Duration;
-use ruiden::{Ruiden, TimeoutError};
+use ruiden::{LinkConfig, Ruiden};
 
-let mut psu = Ruiden::connect_with_timeout("/dev/ttyUSB0", 115_200, 1, Duration::from_secs(3)).await?;
+let mut psu = Ruiden::connect(
+    &LinkConfig::new("/dev/ttyUSB0", 115_200, 1).with_timeout(Duration::from_secs(3)),
+).await?;
 // …or keep the default and tune an existing handle:
 psu = psu.with_timeout(Duration::from_millis(500));
 
 if let Err(err) = psu.update().await {
-    if err.downcast_ref::<TimeoutError>().is_some() {
+    if err.is_timeout() {
         // no answer on the wire — nothing is listening (or wrong baud/slave ID)
     }
 }
@@ -107,29 +112,42 @@ attempt's answer:
 
 ```rust
 use std::time::Duration;
-use ruiden::{Retry, Ruiden};
+use ruiden::{LinkConfig, Retry, Ruiden};
 
-let psu = Ruiden::connect_retrying(
-    "/dev/ttyUSB0",
-    115_200,
-    1,
-    Duration::from_millis(500),
-    Retry { attempts: 20, delay: Duration::from_millis(1_000) },  // ~29 s window
+let psu = Ruiden::connect(
+    &LinkConfig::new("/dev/ttyUSB0", 115_200, 1)
+        .with_timeout(Duration::from_millis(500))
+        .with_retry(Retry { attempts: 20, delay: Duration::from_millis(1_000) }),  // ~29 s window
 ).await?;
 ```
 
+`Ruiden::open(&link)` skips the identification read; use it for raw register
+access, then `fetch_info` before the scaled setters. `Ruiden::attach(ctx)`
+wraps an existing `tokio-modbus` context for non-serial transports.
+
 ### CLI
+
+The binary is behind the `cli` feature (`cargo install --features cli`,
+`cargo run --features cli -- …`).
 
 ```console
 $ ruiden info                          # identification + live measurements
+$ ruiden watch --interval 250          # stream measurements until interrupted
+$ ruiden watch --json --count 3600     # one JSON object per second
 $ ruiden set --v-set 4.2 --i-set 0.69 --output on
+$ ruiden set --lock on --save-preset 3 # lock the keypad, store the setpoints in M3
 $ ruiden dump                          # every known register, with names
 $ ruiden unisoft                       # custom-firmware registers (feature)
 $ ruiden flash RD60181_V1.36.bin       # reboot to bootloader, then update
 ```
 
-Built with `--features unisoft`, `dump` also walks the custom bank (512-979)
-when the unit answers register 512 — note that this drains the event flags and
+`set` also takes `--take-ok`, `--take-out`, `--boot-pow`, `--buzz`, `--logo`
+(`on`/`off`), `--light <N>` and `--lang <N>`.
+
+`dump` reads one bulk block per contiguous register range instead of one
+request per register; a block the unit rejects is retried register by register.
+Built with `--features unisoft`, it also walks the custom bank (512-979) when
+the unit answers register 512 — note that this drains the event flags and
 resets the device's averaging window, since both are read-on-read.
 
 Common options apply to every subcommand: `--port` (default `/dev/ttyUSB0`),
@@ -168,38 +186,38 @@ so a binary built without it still talks to a unit running the custom firmware.
 
 ### What it adds
 
-| Registers | Content |
-|-----------|---------|
-| 512–515   | Magic value `0x1234`, protocol revision, build/revision of the firmware |
-| 516–537   | Read-only mirrors of setpoints and measurements, 32-bit power, averaged V/I, the full state word, charging status, signed temperatures, Ah/Wh/timer/charge-time counters |
-| 538–545   | Configured protection limits: OVP, OCP, 32-bit OPP, ORP, UVP, UCP, UCPT |
-| 546–553   | Raw ADC values (temperatures, input, battery, output V/I) |
-| 563, 588  | Event flags (drain-on-read), display controller ID |
-| 590–634   | Home settings: language, fonts, layout, 25 colours, style flags |
-| 640–652   | Charge settings: cut-off time/current/capacity, OTP, dV/dT delays |
-| 660–698   | Settings: backlight, max power, boot behaviour, LED, interface, baud rates, units |
-| 700–709   | Quick settings: UVP/ORP/UCP thresholds, graph window, min input, max output |
-| 720–728   | Buzzer settings, one flag per sound |
-| 740–745   | Session/timer settings (on and off times, mode) |
-| 889, 890–893 | Save command register, extra calibration registers (read/write only) |
-| 920–979   | Preset slots M0–M9, extended with a 32-bit over-power limit |
+| Registers    | Content                                                                                                                                                                  |
+|--------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 512–515      | Magic value `0x1234`, protocol revision, build/revision of the firmware                                                                                                  |
+| 516–537      | Read-only mirrors of setpoints and measurements, 32-bit power, averaged V/I, the full state word, charging status, signed temperatures, Ah/Wh/timer/charge-time counters |
+| 538–545      | Configured protection limits: OVP, OCP, 32-bit OPP, ORP, UVP, UCP, UCPT                                                                                                  |
+| 546–553      | Raw ADC values (temperatures, input, battery, output V/I)                                                                                                                |
+| 563, 588     | Event flags (drain-on-read), display controller ID                                                                                                                       |
+| 590–634      | Home settings: language, fonts, layout, 25 colours, style flags                                                                                                          |
+| 640–652      | Charge settings: cut-off time/current/capacity, OTP, dV/dT delays                                                                                                        |
+| 660–698      | Settings: backlight, max power, boot behaviour, LED, interface, baud rates, units                                                                                        |
+| 700–709      | Quick settings: UVP/ORP/UCP thresholds, graph window, min input, max output                                                                                              |
+| 720–728      | Buzzer settings, one flag per sound                                                                                                                                      |
+| 740–745      | Session/timer settings (on and off times, mode)                                                                                                                          |
+| 889, 890–893 | Save command register, extra calibration registers (read/write only)                                                                                                     |
+| 920–979      | Preset slots M0–M9, extended with a 32-bit over-power limit                                                                                                              |
 
 Register 79 (`CF_FLAG`) and the extra values of the stock registers — keypad
 lock bits, `OPT_BOOT_POW = 2` (restore the previous output state) and the system
 register's `0xCCCC` restart — are also part of the feature.
 
 ```rust
-use anyhow::Result;
-use ruiden::Ruiden;
+use ruiden::{LinkConfig, Result, Ruiden};
 use ruiden::unisoft::{Language, Save};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut psu = Ruiden::connect("/dev/ttyUSB0", 115_200, 1).await?;
+    let mut psu = Ruiden::connect(&LinkConfig::new("/dev/ttyUSB0", 115_200, 1)).await?;
 
     // Stock firmware never answers 512, so this is how you detect the build.
     if !psu.is_unisoft().await? {
-        anyhow::bail!("stock firmware");
+        println!("stock firmware");
+        return Ok(());
     }
     println!("{} (protocol {})", psu.unisoft_firmware().await?, psu.info.fw);
 
@@ -224,16 +242,20 @@ async fn main() -> Result<()> {
 
 - **Writes live in RAM.** The 590–745 blocks take effect immediately but are
   lost at power-off until the matching `Save` command is written to register
-  889. Every `set_unisoft_*` helper sends it for you; `write_unisoft` does not.
+    889. Every `set_unisoft_*` helper sends it for you; `write_unisoft` does not.
 - **Some reads have side effects.** Register 563 clears the event flags, and
   reading the averaged registers 523/524 resets the device's sample
   accumulators — call `clear_unisoft_averages` before a window you care about.
-- **32-bit counters must be read in one request**, which the helpers do
-  (`read_unisoft_pair`). The `UniSoft` sheet labels registers 12/13 as a 32-bit
-  power value; the stock map (and this crate) uses 12 for the displayed Ah and
-  13 for power, so use 521/522 for the untruncated power.
-- **Calibration is not wrapped.** Registers 890–893 and the `0x1501` key
-  (`unisoft::CAL_KEY`) are only reachable through the raw helpers, as with the
+  The single-value helpers (`unisoft_state`, `unisoft_ah`, …) exist to fetch one
+  thing without paying that average-reset.
+- **32-bit counters must be read in one request**, which the helpers do (`read_unisoft_pair`). Output power is a pair in
+  both banks: 12/13 in the
+  stock map and 521/522 in the custom one. Older code sometimes labels
+  register 12 as a displayed Ah value; it is the high word of the power, which
+  is why an RD6018 (1080 W at ÷100) needs both words. The Ah/Wh counters are
+  the 38/39 and 40/41 pairs.
+- **Calibration is not wrapped.** Registers 890–893 and the `0x1501` key (`unisoft::CAL_KEY`) are only reachable through
+  the raw helpers, as with the
   stock calibration registers: a miscalibrated supply can be dangerous.
 - **Screenshot commands** (`0x5332`/`0x5353` on the system register) are USB-only
   and the pixel transfer is not part of the Modbus reply, so the constants are
@@ -250,5 +272,9 @@ async fn main() -> Result<()> {
   recoverable: hold **ENTER** while powering on to reach the bootloader.
 - **RD6012P** current resolution depends on the selected range; this is
   handled automatically once the device has been identified.
+- **Ah/Wh counters** live in the 38/39 and 40/41 pairs at a ÷1000 divisor on
+  every model — register 12, labelled `Ah` by some older maps, is the high word
+  of the output power. Read it as `status.ah` after `fetch_status`/`update`, or
+  with `get_ah()` when you want it on its own.
 - Temperature registers encode the sign in the *preceding* register (`0` = positive, `1` = negative); decoding handles
   this transparently.
