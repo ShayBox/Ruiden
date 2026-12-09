@@ -105,50 +105,42 @@ impl Model {
         100.0
     }
 
-    /// Rated maximum output voltage in volts, `0.0` when the model is unknown.
+    /// Maximum output voltage the firmware accepts, `0.0` when the model is
+    /// unknown.
     ///
-    /// Every RD/RK model in the catalog is a 60 V supply. The firmware accepts
-    /// a hair more than the rating on some units, so treat this as the
-    /// nameplate value rather than a hard clamp.
+    /// Every RD/RK model in the catalog is a nameplate 60 V supply; the
+    /// firmware lets you set up to 61.0 V.
     #[must_use]
     pub const fn v_max(self) -> f32 {
         match self {
             Self::Unknown => 0.0,
-            _ => 60.0,
+            _ => 61.0,
         }
     }
 
-    /// Rated maximum output current in amps, `0.0` when the model is unknown.
+    /// Maximum output current the firmware accepts, `0.0` when the model is
+    /// unknown.
     ///
-    /// `i_range` is the value of [`crate::Register::I_RANGE`]: the RD6012P is a
-    /// 6 A supply on range `0` and a 12 A supply on range `1`, so its rating
-    /// depends on the selected range. Every other model has a fixed rating.
+    /// The limits sit 0.1 A above each model's nameplate rating; the RD6012P
+    /// accepts 12.1 A on either current range, since `i_range` selects the
+    /// resolution, not a lower limit.
     #[must_use]
-    pub const fn i_max(self, i_range: u16) -> f32 {
+    pub const fn i_max(self) -> f32 {
         match self {
             Self::RK6006 | Self::RD6006 | Self::RD6006P => 6.0,
-            Self::RD6012 => 12.0,
-            Self::RD6012P => {
-                if i_range == 0 {
-                    6.0
-                } else {
-                    12.0
-                }
-            }
-            Self::RD6018 | Self::RD6018P => 18.0,
-            Self::RD6024 => 24.0,
-            Self::RD6030 => 30.0,
+            Self::RD6012 | Self::RD6012P => 12.1,
+            Self::RD6018 | Self::RD6018P => 18.1,
+            Self::RD6024 => 24.1,
+            Self::RD6030 => 30.1,
             Self::Unknown => 0.0,
         }
     }
 
-    /// Rated maximum output power in watts, `0.0` when the model is unknown.
-    ///
-    /// This is the product of [`Self::v_max`] and [`Self::i_max`], so it follows
-    /// the current range on the RD6012P.
+    /// Maximum output power implied by [`Self::v_max`] and [`Self::i_max`],
+    /// `0.0` when the model is unknown.
     #[must_use]
-    pub const fn p_max(self, i_range: u16) -> f32 {
-        self.v_max() * self.i_max(i_range)
+    pub const fn p_max(self) -> f32 {
+        self.v_max() * self.i_max()
     }
 
     /// Whether the model has a real-time clock (registers 48-53).
@@ -203,21 +195,23 @@ mod tests {
 
     #[test]
     fn output_limits() {
-        assert_eq!(Model::RD6006.v_max(), 60.0);
-        assert_eq!(Model::RD6006.i_max(0), 6.0);
-        assert_eq!(Model::RD6006P.i_max(0), 6.0);
-        assert_eq!(Model::RK6006.i_max(0), 6.0);
-        assert_eq!(Model::RD6012.i_max(0), 12.0);
-        assert_eq!(Model::RD6012P.i_max(0), 6.0);
-        assert_eq!(Model::RD6012P.i_max(1), 12.0);
-        assert_eq!(Model::RD6012P.p_max(0), 360.0);
-        assert_eq!(Model::RD6012P.p_max(1), 720.0);
-        assert_eq!(Model::RD6018.p_max(0), 1_080.0);
-        assert_eq!(Model::RD6018P.p_max(0), 1_080.0);
-        assert_eq!(Model::RD6024.p_max(0), 1_440.0);
-        assert_eq!(Model::RD6030.p_max(0), 1_800.0);
+        assert_eq!(Model::RD6006.v_max(), 61.0);
+        assert_eq!(Model::RD6006.i_max(), 6.0);
+        assert_eq!(Model::RD6006P.i_max(), 6.0);
+        assert_eq!(Model::RK6006.i_max(), 6.0);
+        assert_eq!(Model::RD6012.i_max(), 12.1);
+        assert_eq!(Model::RD6012P.i_max(), 12.1);
+        assert_eq!(Model::RD6018.i_max(), 18.1);
+        assert_eq!(Model::RD6018P.i_max(), 18.1);
+        assert_eq!(Model::RD6024.i_max(), 24.1);
+        assert_eq!(Model::RD6030.i_max(), 30.1);
+        assert_eq!(Model::RD6012P.p_max(), 61.0 * 12.1);
+        assert_eq!(Model::RD6018.p_max(), 61.0 * 18.1);
+        assert_eq!(Model::RD6018P.p_max(), 61.0 * 18.1);
+        assert_eq!(Model::RD6024.p_max(), 61.0 * 24.1);
+        assert_eq!(Model::RD6030.p_max(), 61.0 * 30.1);
         assert_eq!(Model::Unknown.v_max(), 0.0);
-        assert_eq!(Model::Unknown.p_max(0), 0.0);
+        assert_eq!(Model::Unknown.p_max(), 0.0);
     }
 
     #[test]

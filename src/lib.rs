@@ -765,7 +765,7 @@ impl Ruiden {
     /// Will return `Err` if the value is out of range or the write fails.
     pub async fn set_i_set(&mut self, amps: f32) -> Result<()> {
         let model = self.info.model;
-        check_limit("current", amps, model.i_max(self.info.i_range), model)?;
+        check_limit("current", amps, model.i_max(), model)?;
         let word = scaled_word(amps, model.i_mul(self.info.i_range))?;
         self.write_one(Register::I_SET, word).await?;
         self.info.i_set = amps;
@@ -1028,7 +1028,7 @@ async fn guarded<T>(wait: Duration, op: String, request: impl Future<Output = T>
         .map_err(|_| Error::Timeout { op })
 }
 
-/// Rejects a setpoint above the model's rated output.
+/// Rejects a setpoint above the model's maximum accepted output.
 ///
 /// Unknown models carry no rating (`0.0`), which means "no limit recorded"
 /// rather than "nothing may be written". The unit clamps what it accepts; this
@@ -1052,13 +1052,14 @@ mod tests {
 
     #[test]
     fn setpoints_are_checked_against_the_rated_output() {
-        assert!(check_limit("voltage", 60.0, Model::RD6018.v_max(), Model::RD6018).is_ok());
-        assert!(check_limit("voltage", 60.1, Model::RD6018.v_max(), Model::RD6018).is_err());
-        assert!(check_limit("current", 6.0, Model::RD6012P.i_max(0), Model::RD6012P).is_ok());
-        assert!(check_limit("current", 6.1, Model::RD6012P.i_max(0), Model::RD6012P).is_err());
-        assert!(check_limit("current", 12.0, Model::RD6012P.i_max(1), Model::RD6012P).is_ok());
+        assert!(check_limit("voltage", 61.0, Model::RD6018.v_max(), Model::RD6018).is_ok());
+        assert!(check_limit("voltage", 61.1, Model::RD6018.v_max(), Model::RD6018).is_err());
+        assert!(check_limit("current", 6.0, Model::RD6006.i_max(), Model::RD6006).is_ok());
+        assert!(check_limit("current", 6.1, Model::RD6006.i_max(), Model::RD6006).is_err());
+        assert!(check_limit("current", 12.1, Model::RD6012P.i_max(), Model::RD6012P).is_ok());
+        assert!(check_limit("current", 12.2, Model::RD6012P.i_max(), Model::RD6012P).is_err());
         // an unidentified unit reports no rating, so nothing is rejected
-        assert!(check_limit("current", 99.0, Model::Unknown.i_max(0), Model::Unknown).is_ok());
+        assert!(check_limit("current", 99.0, Model::Unknown.i_max(), Model::Unknown).is_ok());
     }
 
     #[test]

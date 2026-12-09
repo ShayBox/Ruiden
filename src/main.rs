@@ -196,8 +196,8 @@ async fn info(link: &LinkConfig) -> Result<()> {
     println!(
         "LIMITS  : {} V / {} A / {} W",
         psu.info.model.v_max(),
-        psu.info.model.i_max(psu.info.i_range),
-        psu.info.model.p_max(psu.info.i_range),
+        psu.info.model.i_max(),
+        psu.info.model.p_max(),
     );
     println!("SN      : {}", psu.info.sn);
     println!("FW      : {}.{}", psu.info.fw / 100, psu.info.fw % 100);

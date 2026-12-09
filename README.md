@@ -23,17 +23,17 @@ supplies](https://riden.ruidenbdc.com/), speaking Modbus RTU over a serial (USB/
 
 ## Supported devices
 
-| Model   | Device ID   | Voltage | Current        | Power | Rated max                 |
-|---------|-------------|---------|----------------|-------|---------------------------|
-| RD6006  | 60060–60064 | ÷100    | ÷1000          | ÷100  | 60 V / 6 A / 360 W        |
-| RD6006P | 60065       | ÷1000   | ÷10000         | ÷1000 | 60 V / 6 A / 360 W        |
-| RK6006  | 60066       | ÷100    | ÷1000          | ÷100  | 60 V / 6 A / 360 W        |
-| RD6012  | 60120–60124 | ÷100    | ÷100           | ÷100  | 60 V / 12 A / 720 W       |
-| RD6012P | 60125–60129 | ÷1000   | ÷10000 / ÷1000 | ÷1000 | 60 V / 6–12 A / 360–720 W |
-| RD6018  | 60180–60184 | ÷100    | ÷100           | ÷100  | 60 V / 18 A / 1080 W      |
-| RD6018P | 60185–60189 | ÷1000   | ÷1000          | ÷1000 | 60 V / 18 A / 1080 W      |
-| RD6024  | 60240–60249 | ÷100    | ÷100           | ÷100  | 60 V / 24 A / 1440 W      |
-| RD6030  | 60300–60309 | ÷100    | ÷100           | ÷100  | 60 V / 30 A / 1800 W      |
+| Model   | Device ID   | Voltage | Current        | Power | Settable max  |
+|---------|-------------|---------|----------------|-------|---------------|
+| RD6006  | 60060–60064 | ÷100    | ÷1000          | ÷100  | 61 V / 6 A    |
+| RD6006P | 60065       | ÷1000   | ÷10000         | ÷1000 | 61 V / 6 A    |
+| RK6006  | 60066       | ÷100    | ÷1000          | ÷100  | 61 V / 6 A    |
+| RD6012  | 60120–60124 | ÷100    | ÷100           | ÷100  | 61 V / 12.1 A |
+| RD6012P | 60125–60129 | ÷1000   | ÷10000 / ÷1000 | ÷1000 | 61 V / 12.1 A |
+| RD6018  | 60180–60184 | ÷100    | ÷100           | ÷100  | 61 V / 18.1 A |
+| RD6018P | 60185–60189 | ÷1000   | ÷1000          | ÷1000 | 61 V / 18.1 A |
+| RD6024  | 60240–60249 | ÷100    | ÷100           | ÷100  | 61 V / 24.1 A |
+| RD6030  | 60300–60309 | ÷100    | ÷100           | ÷100  | 61 V / 30.1 A |
 
 ## Installation
 
@@ -94,15 +94,15 @@ use std::time::Duration;
 use ruiden::{LinkConfig, Ruiden};
 
 let mut psu = Ruiden::connect(
-    &LinkConfig::new("/dev/ttyUSB0", 115_200, 1).with_timeout(Duration::from_secs(3)),
+& LinkConfig::new("/dev/ttyUSB0", 115_200, 1).with_timeout(Duration::from_secs(3)),
 ).await?;
 // …or keep the default and tune an existing handle:
 psu = psu.with_timeout(Duration::from_millis(500));
 
 if let Err(err) = psu.update().await {
-    if err.is_timeout() {
-        // no answer on the wire — nothing is listening (or wrong baud/slave ID)
-    }
+if err.is_timeout() {
+// no answer on the wire — nothing is listening (or wrong baud/slave ID)
+}
 }
 ```
 
@@ -115,9 +115,9 @@ use std::time::Duration;
 use ruiden::{LinkConfig, Retry, Ruiden};
 
 let psu = Ruiden::connect(
-    &LinkConfig::new("/dev/ttyUSB0", 115_200, 1)
-        .with_timeout(Duration::from_millis(500))
-        .with_retry(Retry { attempts: 20, delay: Duration::from_millis(1_000) }),  // ~29 s window
+& LinkConfig::new("/dev/ttyUSB0", 115_200, 1)
+.with_timeout(Duration::from_millis(500))
+.with_retry(Retry { attempts: 20, delay: Duration::from_millis(1_000) }),  // ~29 s window
 ).await?;
 ```
 
